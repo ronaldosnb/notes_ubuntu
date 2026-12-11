@@ -1,1 +1,13 @@
+# Compilação
 /target
+
+# Pacotes gerados localmente (scripts/build-deb.sh)
+/*.deb
+
+# Editores e sistema
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store

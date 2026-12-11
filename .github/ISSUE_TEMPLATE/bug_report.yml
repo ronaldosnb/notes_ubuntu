@@ -1,0 +1,57 @@
+name: Relatar um bug
+description: Algo não funciona como deveria.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: descricao
+    attributes:
+      label: O que aconteceu?
+      description: Descreva o problema e o que você esperava que acontecesse.
+    validations:
+      required: true
+  - type: textarea
+    id: passos
+    attributes:
+      label: Como reproduzir
+      placeholder: |
+        1. Abra a janela pelo ícone da barra
+        2. Clique em ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: versao
+    attributes:
+      label: Versão do Notes Ubuntu
+      description: "Veja com `apt policy notes-ubuntu` ou `dpkg -s notes-ubuntu`."
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: instalacao
+    attributes:
+      label: Como foi instalado?
+      options:
+        - Pacote .deb / repositório APT
+        - scripts/install.sh
+        - cargo run (desenvolvimento)
+    validations:
+      required: true
+  - type: input
+    id: sistema
+    attributes:
+      label: Sistema
+      description: Versão do Ubuntu e sessão (Wayland ou X11).
+      placeholder: "Ubuntu 26.04, Wayland"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Erros do app: rode `notes-ubuntu --quit` e depois `notes-ubuntu` num terminal.
+        Erros da extensão: `journalctl -b -o cat /usr/bin/gnome-shell | grep -i notes`.
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: Capturas de tela ou mais detalhes
