@@ -68,8 +68,9 @@ sudo apt update && sudo apt upgrade
 <summary>Prefere adicionar o repositório APT antes de instalar?</summary>
 
 ```sh
-curl -fsSL https://ronaldosnb.github.io/notes_ubuntu/notes-ubuntu-archive-keyring.gpg \
-  | sudo tee /usr/share/keyrings/notes-ubuntu-archive-keyring.gpg > /dev/null
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo wget -qO /etc/apt/keyrings/notes-ubuntu-archive-keyring.gpg \
+  https://ronaldosnb.github.io/notes_ubuntu/notes-ubuntu-archive-keyring.gpg
 
 sudo tee /etc/apt/sources.list.d/notes-ubuntu.sources > /dev/null <<'EOF'
 Types: deb
@@ -77,11 +78,14 @@ URIs: https://ronaldosnb.github.io/notes_ubuntu/
 Suites: stable
 Components: main
 Architectures: amd64
-Signed-By: /usr/share/keyrings/notes-ubuntu-archive-keyring.gpg
+Signed-By: /etc/apt/keyrings/notes-ubuntu-archive-keyring.gpg
 EOF
 
 sudo apt update && sudo apt install notes-ubuntu
 ```
+
+Esses são exatamente os mesmos arquivos que o pacote instala, então não há
+conflito se depois você instalar um `.deb` baixado das Releases.
 
 Depois, faça logout/login uma vez, como acima.
 
@@ -135,6 +139,11 @@ Para fazer backup, copie a pasta `~/.local/share/notes-ubuntu/`.
 notes-ubuntu --cleanup        # remove o atalho e a ativação da extensão do seu usuário
 sudo apt remove notes-ubuntu
 ```
+
+O `apt remove` mantém o repositório APT configurado
+(`/etc/apt/sources.list.d/notes-ubuntu.sources` e
+`/etc/apt/keyrings/notes-ubuntu-archive-keyring.gpg`), o que facilita
+reinstalar; para apagá-lo também, use `sudo apt purge notes-ubuntu`.
 
 As suas tarefas **não** são apagadas. Para apagá-las também:
 `rm -r ~/.local/share/notes-ubuntu ~/.config/notes-ubuntu`.

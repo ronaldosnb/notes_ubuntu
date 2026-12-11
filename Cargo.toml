@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.92"
 description = "Checklist de atividades na barra superior do Ubuntu"
 license = "MIT"
+authors = ["ronaldosnb"]
+repository = "https://github.com/ronaldosnb/notes_ubuntu"
+homepage = "https://github.com/ronaldosnb/notes_ubuntu"
+readme = "README.md"
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_20"] }
@@ -17,3 +21,45 @@ serde_json = "1"
 [profile.release]
 lto = true
 strip = true
+
+# Pacote .deb (cargo-deb). Use `scripts/build-deb.sh`, que gera a variante
+# `apt` (com a fonte APT e o chaveiro, para receber atualizações via
+# `sudo apt update`). `cargo deb` puro, ou `scripts/build-deb.sh --no-keyring`,
+# gera um pacote só para testes locais, sem a fonte APT nem o chaveiro.
+[package.metadata.deb]
+maintainer = "ronaldosnb <ronaldosnb@users.noreply.github.com>"
+copyright = "2026 ronaldosnb"
+section = "utils"
+priority = "optional"
+depends = "$auto, gnome-shell (>= 50)"
+changelog = "packaging/debian/changelog"
+# Arquivo copyright no formato DEP-5, com o texto do LICENSE.
+license-file = ["packaging/debian/copyright", "0"]
+maintainer-scripts = "packaging/debian/"
+extended-description = """\
+Checklist de atividades que fica na barra superior do Ubuntu (GNOME). Um \
+clique no ícone da barra (ou o atalho Super+Alt+N) abre e fecha a lista de \
+tarefas. Inclui a extensão do GNOME Shell que mostra o ícone, o lançador e o \
+início automático ao entrar na sessão.
+
+A task checklist for the Ubuntu (GNOME) top bar: click the panel icon or \
+press Super+Alt+N to show or hide your to-do list."""
+assets = [
+    ["target/release/notes-ubuntu", "usr/bin/", "755"],
+    ["data/io.github.ronaldosnb.NotesUbuntu.desktop", "usr/share/applications/", "644"],
+    ["assets/icons/hicolor/scalable/apps/io.github.ronaldosnb.NotesUbuntu.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["data/notes-ubuntu-autostart.desktop", "etc/xdg/autostart/", "644"],
+    ["gnome-extension/notes-ubuntu@ronaldosnb.github.io/**/*", "usr/share/gnome-shell/extensions/notes-ubuntu@ronaldosnb.github.io/", "644"],
+    ["README.md", "usr/share/doc/notes-ubuntu/", "644"],
+]
+
+# Pacote publicado (GitHub Release e repositório APT): acrescenta a fonte APT e
+# o chaveiro público que assina o repositório. Os dois ficam em /etc e por isso
+# são conffiles: `apt remove` mantém ambos (o `apt update` segue funcionando) e
+# `apt purge` apaga ambos.
+[package.metadata.deb.variants.apt]
+name = "notes-ubuntu"
+merge-assets.append = [
+    ["packaging/apt/notes-ubuntu.sources", "etc/apt/sources.list.d/", "644"],
+    ["packaging/apt/notes-ubuntu-archive-keyring.gpg", "etc/apt/keyrings/", "644"],
+]

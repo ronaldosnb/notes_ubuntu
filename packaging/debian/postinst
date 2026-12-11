@@ -1,0 +1,12 @@
+#!/bin/sh
+# Notes Ubuntu: dica ao instalar pela primeira vez. A configuração por usuário
+# (ativar a extensão do GNOME Shell e o atalho Super+Alt+N) é feita pelo
+# próprio app na primeira vez que ele roda em cada conta.
+set -e
+
+if [ "$1" = "configure" ] && [ -z "$2" ]; then
+    echo "Notes Ubuntu instalado. Abra-o pelo menu de aplicativos; para o ícone"
+    echo "aparecer na barra superior, saia da sessão e entre de novo."
+fi
+
+exit 0

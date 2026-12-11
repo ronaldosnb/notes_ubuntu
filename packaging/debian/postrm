@@ -1,0 +1,25 @@
+#!/bin/sh
+# Notes Ubuntu: o pacote não mexe nas configurações de cada usuário (atalho de
+# teclado e lista de extensões ativas do GNOME), e um script de pacote não pode
+# rodar `notes-ubuntu --cleanup` como o usuário. Só avisa como limpá-las.
+set -e
+
+case "$1" in
+    remove)
+        echo "Notes Ubuntu removido. As tarefas e as configurações de cada usuário"
+        echo "(atalho Super+Alt+N e ativação da extensão) foram mantidas; elas não"
+        echo "atrapalham. Para limpá-las numa próxima vez, rode 'notes-ubuntu --cleanup'"
+        echo "como o seu usuário antes de remover o pacote. Agora, o atalho pode ser"
+        echo "apagado em Configurações > Teclado > Atalhos de teclado."
+        echo "A fonte APT do projeto continua configurada; para apagá-la também:"
+        echo "sudo apt purge notes-ubuntu"
+        ;;
+    purge|upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+    *)
+        echo "postrm chamado com argumento desconhecido: $1" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

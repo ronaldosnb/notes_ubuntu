@@ -240,11 +240,10 @@ fn media_keys_settings() -> Option<gio::Settings> {
     settings_for(MEDIA_KEYS_SCHEMA, &[CUSTOM_KEY])
 }
 
-/// Cria ou atualiza o atalho personalizado "Notes Ubuntu" (mesma lógica de
-/// `scripts/gnome_shortcut.py`): atualiza no lugar a entrada com esse nome ou
-/// usa o primeiro `customN` livre; preenche a entrada antes de incluí-la na
-/// lista e preserva os demais atalhos. Avisa no stderr se o atalho já é
-/// usado por outra entrada.
+/// Cria ou atualiza o atalho personalizado "Notes Ubuntu": atualiza no lugar
+/// a entrada com esse nome ou usa o primeiro `customN` livre; preenche a
+/// entrada antes de incluí-la na lista e preserva os demais atalhos. Avisa no
+/// stderr se o atalho já é usado por outra entrada.
 pub fn register_shortcut(command: &str, binding: &str) -> Result<ShortcutRegistered, String> {
     let Some(media) = media_keys_settings() else {
         return Ok(ShortcutRegistered::Unavailable);

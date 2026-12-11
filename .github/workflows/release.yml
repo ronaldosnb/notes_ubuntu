@@ -1,0 +1,186 @@
+name: Release
+
+# Publica uma versão ao enviar uma tag vX.Y.Z (igual à versão do Cargo.toml):
+# gera o .deb, cria o GitHub Release com ele e atualiza o repositório APT no
+# branch gh-pages (servido pelo GitHub Pages).
+#
+# Segredos necessários:
+#   APT_SIGNING_KEY         chave privada OpenPGP (ASCII-armored) do repositório
+#   APT_SIGNING_PASSPHRASE  senha dessa chave (opcional)
+# A chave pública correspondente precisa estar versionada em
+# packaging/apt/notes-ubuntu-archive-keyring.gpg (formato binário).
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+# Duas versões publicadas ao mesmo tempo não podem disputar o gh-pages.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_DEB_VERSION: 3.8.0
+
+jobs:
+  deb:
+    name: Gerar o .deb (Ubuntu 26.04)
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    outputs:
+      deb-name: ${{ steps.build.outputs.deb-name }}
+    steps:
+      - name: Dependências
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            ca-certificates git rustc cargo pkg-config build-essential dpkg-dev \
+            libgtk-4-dev libadwaita-1-dev
+
+      - uses: actions/checkout@v5
+
+      - name: A tag corresponde à versão do Cargo.toml
+        run: |
+          version="$(sed -n '/^\[package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p}' Cargo.toml | head -n1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::A tag $GITHUB_REF_NAME não corresponde à versão $version do Cargo.toml (esperado v$version)."
+            exit 1
+          fi
+
+      - name: O chaveiro público do repositório APT está versionado
+        run: |
+          if [ ! -s packaging/apt/notes-ubuntu-archive-keyring.gpg ]; then
+            echo "::error::packaging/apt/notes-ubuntu-archive-keyring.gpg não existe. Exporte a chave pública de assinatura (gpg --export <FINGERPRINT>) para esse arquivo e faça commit antes de criar a tag."
+            exit 1
+          fi
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+          key: ubuntu-26.04-cargo-release-${{ hashFiles('Cargo.lock') }}-deb${{ env.CARGO_DEB_VERSION }}
+          restore-keys: ubuntu-26.04-cargo-release-
+
+      - name: cargo test
+        run: cargo test --locked
+
+      - name: Gerar o .deb
+        id: build
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo deb --version 2>/dev/null | grep -qx "cargo-deb $CARGO_DEB_VERSION" \
+            || cargo install cargo-deb --locked --version "$CARGO_DEB_VERSION"
+          deb="$(scripts/build-deb.sh | tail -n1)"
+          dpkg-deb -I "$deb"
+          dpkg-deb -c "$deb"
+          mkdir -p dist
+          cp "$deb" dist/
+          echo "deb-name=$(basename "$deb")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  publish:
+    name: GitHub Release e repositório APT
+    needs: deb
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: dist
+
+      - name: Notas da versão (seção do CHANGELOG.md)
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [ -f CHANGELOG.md ]; then
+            awk -v v="$version" '
+              BEGIN { gsub(/\./, "\\.", v); start = "^## \\[?v?" v "\\]?([[:space:]]|$)" }
+              $0 ~ start { on = 1; next }
+              on && (/^## / || /^\[[^]]+\]: /) { exit }
+              on { print }
+            ' CHANGELOG.md > release-notes.md
+          fi
+          if [ ! -s release-notes.md ] || ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "Veja o [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/CHANGELOG.md)." > release-notes.md
+          fi
+          cat >> release-notes.md <<NOTES
+
+          ## Instalação (Ubuntu 26.04)
+
+          Baixe \`${{ needs.deb.outputs.deb-name }}\` abaixo e instale com:
+
+          \`\`\`sh
+          sudo apt install ./${{ needs.deb.outputs.deb-name }}
+          \`\`\`
+
+          O pacote configura o repositório APT do projeto; as próximas versões chegam com \`sudo apt update && sudo apt upgrade\`.
+          NOTES
+          cat release-notes.md
+
+      - name: Criar o GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # Reexecução: o .deb é o mesmo (versão já publicada não muda).
+            gh release upload "$GITHUB_REF_NAME" dist/*.deb --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.deb \
+              --title "Notes Ubuntu ${GITHUB_REF_NAME#v}" \
+              --notes-file release-notes.md \
+              --verify-tag
+          fi
+
+      - name: Ferramentas do repositório APT
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends apt-utils gnupg
+
+      - name: Checkout do gh-pages (cria o branch órfão se não existir)
+        run: |
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null; then
+            git fetch --depth=1 origin gh-pages
+            git worktree add --detach site FETCH_HEAD
+          else
+            git worktree add --orphan -b gh-pages site
+          fi
+
+      - name: Atualizar o repositório APT
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          APT_SIGNING_PASSPHRASE: ${{ secrets.APT_SIGNING_PASSPHRASE }}
+        run: |
+          if [ -z "$APT_SIGNING_KEY" ]; then
+            echo "::error::O segredo APT_SIGNING_KEY não está configurado (gh secret set APT_SIGNING_KEY)."
+            exit 1
+          fi
+          scripts/apt-repo.sh --keyring packaging/apt/notes-ubuntu-archive-keyring.gpg dist site
+
+      - name: Publicar o gh-pages
+        working-directory: site
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nada mudou no repositório APT."
+            exit 0
+          fi
+          git commit -q -m "Repositório APT: ${GITHUB_REF_NAME}"
+          git push origin HEAD:refs/heads/gh-pages

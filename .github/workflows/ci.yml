@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_DEB_VERSION: 3.8.0
+
+jobs:
+  lint:
+    name: Scripts, extensão e .desktop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Sintaxe dos scripts shell
+        run: |
+          for f in scripts/*.sh packaging/debian/postinst packaging/debian/postrm; do
+            echo "bash -n $f"
+            bash -n "$f"
+          done
+
+      - name: Sintaxe da extensão do GNOME Shell
+        run: |
+          find gnome-extension -name '*.js' -print0 | xargs -0 -n1 node --check
+          node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' \
+            gnome-extension/notes-ubuntu@ronaldosnb.github.io/metadata.json
+
+      - name: Validar arquivos .desktop
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends desktop-file-utils
+          desktop-file-validate data/*.desktop
+
+  build:
+    name: Compilar, testar e empacotar (Ubuntu 26.04)
+    runs-on: ubuntu-latest
+    # Os runners hospedados não têm GTK 4.22 / libadwaita 1.9.
+    container: ubuntu:26.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Dependências
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            ca-certificates git rustc cargo pkg-config build-essential dpkg-dev \
+            libgtk-4-dev libadwaita-1-dev
+
+      - uses: actions/checkout@v5
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+            target
+          key: ubuntu-26.04-cargo-${{ hashFiles('Cargo.lock') }}-deb${{ env.CARGO_DEB_VERSION }}
+          restore-keys: ubuntu-26.04-cargo-
+
+      - name: cargo build
+        run: cargo build --locked
+
+      - name: cargo test
+        run: cargo test --locked
+
+      - name: Pacote .deb de teste (sem chaveiro)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo deb --version 2>/dev/null | grep -qx "cargo-deb $CARGO_DEB_VERSION" \
+            || cargo install cargo-deb --locked --version "$CARGO_DEB_VERSION"
+          deb="$(scripts/build-deb.sh --no-keyring | tail -n1)"
+          dpkg-deb -I "$deb"
+          dpkg-deb -c "$deb"

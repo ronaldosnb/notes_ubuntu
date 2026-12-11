@@ -4,12 +4,13 @@
 # Variáveis de ambiente opcionais:
 #   NOTES_UBUNTU_SHORTCUT=<atalho>   atalho global (padrão: <Super><Alt>n)
 #   NOTES_UBUNTU_SKIP_BUILD=1        não roda `cargo build` (usa o binário existente)
-#   NOTES_UBUNTU_SKIP_GSETTINGS=1    não registra o atalho nem ativa a extensão no GNOME
+#   NOTES_UBUNTU_SKIP_GSETTINGS=1    não roda `notes-ubuntu --setup` (atalho e ativação da
+#                                    extensão) e grava o marcador de primeira execução para
+#                                    que o app também não configure o GNOME sozinho
 set -euo pipefail
 
 APP_ID="io.github.ronaldosnb.NotesUbuntu"
 BIN_NAME="notes-ubuntu"
-SHORTCUT_NAME="Notes Ubuntu"
 SHORTCUT="${NOTES_UBUNTU_SHORTCUT:-<Super><Alt>n}"
 EXT_UUID="notes-ubuntu@ronaldosnb.github.io"
 
@@ -24,6 +25,7 @@ AUTOSTART_DIR="$CONFIG_HOME/autostart"
 EXT_SRC="$ROOT/gnome-extension/$EXT_UUID"
 EXT_DIR="$DATA_HOME/gnome-shell/extensions/$EXT_UUID"
 BIN="$BIN_DIR/$BIN_NAME"
+SETUP_MARKER="${NOTES_UBUNTU_SETUP:-$CONFIG_HOME/$BIN_NAME/setup.json}"
 
 ICONS=(
     "scalable/apps/$APP_ID.svg"
@@ -40,6 +42,15 @@ die() { printf 'erro: %s\n' "$*" >&2; exit 1; }
 
 if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     die "não execute este script como root/sudo; ele instala apenas para o seu usuário."
+fi
+
+# O pacote .deb instala a extensão em /usr/share; a cópia em ~/.local tem
+# prioridade sobre ela, e o binário em ~/.local/bin costuma vir antes no PATH.
+if command -v dpkg-query >/dev/null 2>&1 \
+    && [[ "$(dpkg-query -W -f='${db:Status-Status}' "$BIN_NAME" 2>/dev/null)" == "installed" ]]; then
+    warn "o pacote .deb '$BIN_NAME' está instalado no sistema. Esta instalação em ~/.local"
+    warn "vai sobrepor o binário e a extensão do pacote para o seu usuário. Para voltar a"
+    warn "usar só o pacote, rode scripts/uninstall.sh depois."
 fi
 
 is_running() { pgrep -u "$(id -u)" -x "$BIN_NAME" >/dev/null 2>&1; }
@@ -134,44 +145,26 @@ chmod -R u=rwX,go=rX "$ext_tmp"
 rm -rf -- "$EXT_DIR"
 mv -- "$ext_tmp" "$EXT_DIR"
 
+# 6. Configuração do GNOME (ativar a extensão e o atalho global) ------------------
+# Feita pelo próprio binário (`notes-ubuntu --setup`), que também grava o
+# marcador de primeira execução para o app não refazê-la sozinho.
 ext_status="não ativada"
-ext_enabled=0
-if [[ "${NOTES_UBUNTU_SKIP_GSETTINGS:-0}" == "1" ]]; then
-    ext_status="instalada, não ativada (NOTES_UBUNTU_SKIP_GSETTINGS=1); ative com: gnome-extensions enable $EXT_UUID"
-else
-    info "Ativando extensão $EXT_UUID"
-    # Funciona quando o Shell já conhece a extensão; numa primeira instalação
-    # no Wayland falha, então a ativação também é gravada no gsettings e vale
-    # a partir do próximo login.
-    if command -v gnome-extensions >/dev/null 2>&1 \
-        && gnome-extensions enable "$EXT_UUID" >/dev/null 2>&1; then
-        ext_enabled=1
-    fi
-    if command -v gsettings >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-        if python3 "$ROOT/scripts/gnome_extension.py" enable "$EXT_UUID"; then
-            ext_enabled=1
-        fi
-    fi
-    if [[ "$ext_enabled" == "1" ]]; then
-        ext_status="ativada"
-    else
-        warn "não foi possível ativar a extensão; ative-a no app Extensões ou com: gnome-extensions enable $EXT_UUID"
-    fi
-fi
-
-# 6. Atalho de teclado global -------------------------------------------------
 shortcut_status="não configurado"
 if [[ "${NOTES_UBUNTU_SKIP_GSETTINGS:-0}" == "1" ]]; then
+    ext_status="instalada, não ativada (NOTES_UBUNTU_SKIP_GSETTINGS=1); ative com: gnome-extensions enable $EXT_UUID"
     shortcut_status="ignorado (NOTES_UBUNTU_SKIP_GSETTINGS=1)"
-elif ! command -v gsettings >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
-    warn "gsettings ou python3 não encontrado; atalho de teclado não configurado."
+    # Sem o marcador, a primeira execução do app configuraria o GNOME mesmo assim.
+    if [[ ! -e "$SETUP_MARKER" ]]; then
+        mkdir -p "$(dirname -- "$SETUP_MARKER")"
+        printf '{"version":1}\n' > "$SETUP_MARKER"
+    fi
 else
-    info "Registrando atalho $SHORTCUT"
-    if python3 "$ROOT/scripts/gnome_shortcut.py" install \
-        "$SHORTCUT_NAME" "$(printf '%q' "$BIN") --toggle" "$SHORTCUT" >/dev/null; then
+    info "Ativando a extensão e registrando o atalho $SHORTCUT ($BIN_NAME --setup)"
+    if NOTES_UBUNTU_SHORTCUT="$SHORTCUT" "$BIN" --setup; then
+        ext_status="ativada"
         shortcut_status="$SHORTCUT"
     else
-        warn "não foi possível registrar o atalho de teclado."
+        warn "'$BIN --setup' falhou; ative a extensão no app Extensões e configure o atalho em Configurações → Teclado."
     fi
 fi
 

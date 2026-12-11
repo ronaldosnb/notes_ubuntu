@@ -2,15 +2,14 @@
 # Remove o Notes Ubuntu do usuário atual. Os dados (tarefas) são preservados.
 #
 # Variáveis de ambiente opcionais:
-#   NOTES_UBUNTU_SKIP_GSETTINGS=1    não mexe nos atalhos nem nas extensões do GNOME
+#   NOTES_UBUNTU_SKIP_GSETTINGS=1    não roda `notes-ubuntu --cleanup` (não mexe no atalho
+#                                    nem na lista de extensões ativas do GNOME)
 set -euo pipefail
 
 APP_ID="io.github.ronaldosnb.NotesUbuntu"
 BIN_NAME="notes-ubuntu"
 SHORTCUT_NAME="Notes Ubuntu"
 EXT_UUID="notes-ubuntu@ronaldosnb.github.io"
-
-ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 BIN_DIR="$HOME/.local/bin"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -45,28 +44,20 @@ if is_running; then
     if is_running; then warn "o app ainda está em execução; feche-o manualmente."; fi
 fi
 
-# 2. Atalho de teclado --------------------------------------------------------
+# 2. Configuração do GNOME (atalho e ativação da extensão) ---------------------
+# `notes-ubuntu --cleanup` remove o atalho, desativa a extensão e apaga o
+# marcador de primeira execução; precisa rodar antes de apagar o binário.
 if [[ "${NOTES_UBUNTU_SKIP_GSETTINGS:-0}" == "1" ]]; then
     :
-elif command -v gsettings >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    info "Removendo atalho de teclado \"$SHORTCUT_NAME\""
-    python3 "$ROOT/scripts/gnome_shortcut.py" remove "$SHORTCUT_NAME" >/dev/null \
-        || warn "não foi possível remover o atalho de teclado."
+elif [[ -x "$BIN" ]]; then
+    info "Removendo atalho e desativando a extensão ($BIN_NAME --cleanup)"
+    "$BIN" --cleanup \
+        || warn "'$BIN --cleanup' falhou; remova o atalho \"$SHORTCUT_NAME\" em Configurações → Teclado e desative a extensão $EXT_UUID no app Extensões."
 else
-    warn "gsettings ou python3 não encontrado; atalho de teclado não removido."
+    warn "$BIN não encontrado; atalho \"$SHORTCUT_NAME\" e ativação da extensão não removidos."
 fi
 
 # 3. Extensão do GNOME Shell --------------------------------------------------
-if [[ "${NOTES_UBUNTU_SKIP_GSETTINGS:-0}" != "1" ]]; then
-    info "Desativando extensão $EXT_UUID"
-    if command -v gnome-extensions >/dev/null 2>&1; then
-        gnome-extensions disable "$EXT_UUID" >/dev/null 2>&1 || true
-    fi
-    if command -v gsettings >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-        python3 "$ROOT/scripts/gnome_extension.py" disable "$EXT_UUID" \
-            || warn "não foi possível remover a extensão da lista de extensões ativas."
-    fi
-fi
 if [[ -d "$EXT_DIR" ]]; then
     info "Removendo extensão em $EXT_DIR"
     rm -rf -- "$EXT_DIR"
@@ -90,7 +81,14 @@ fi
 
 # 5. Resumo -------------------------------------------------------------------
 echo
-echo "Notes Ubuntu removido."
+echo "Notes Ubuntu removido de ~/.local."
+if command -v dpkg-query >/dev/null 2>&1 \
+    && [[ "$(dpkg-query -W -f='${db:Status-Status}' "$BIN_NAME" 2>/dev/null)" == "installed" ]]; then
+    echo "  O pacote .deb continua instalado no sistema; para removê-lo: sudo apt remove $BIN_NAME"
+    if [[ "${NOTES_UBUNTU_SKIP_GSETTINGS:-0}" != "1" ]]; then
+        echo "  (o app do pacote reconfigura o atalho e a extensão na próxima vez que abrir)."
+    fi
+fi
 if [[ -d "$USER_DATA" ]]; then
     echo "  Suas tarefas foram mantidas em: $USER_DATA"
     echo "  Para apagá-las também: rm -r \"$USER_DATA\""
