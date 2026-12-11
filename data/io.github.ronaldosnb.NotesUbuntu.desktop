@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Notes Ubuntu
+GenericName=Lista de tarefas
+Comment=Checklist de atividades na barra superior
+Exec=notes-ubuntu
+Icon=io.github.ronaldosnb.NotesUbuntu
+Terminal=false
+Categories=Utility;
+Keywords=tarefas;checklist;lista;notas;todo;afazeres;
+StartupNotify=false
+SingleMainWindow=true

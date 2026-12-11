@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#ece8e5"/>
+    </linearGradient>
+    <linearGradient id="header" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f26b3a"/>
+      <stop offset="1" stop-color="#e95420"/>
+    </linearGradient>
+  </defs>
+  <!-- sombra -->
+  <rect x="16" y="16" width="96" height="104" rx="14" fill="#000000" opacity="0.18"/>
+  <!-- folha -->
+  <rect x="16" y="12" width="96" height="104" rx="14" fill="url(#paper)"/>
+  <!-- cabeçalho -->
+  <path d="M30 12h68a14 14 0 0 1 14 14v8H16v-8a14 14 0 0 1 14-14z" fill="url(#header)"/>
+  <rect x="16" y="34" width="96" height="2" fill="#c7461a" opacity="0.35"/>
+  <!-- linha 1: concluída -->
+  <rect x="28" y="48" width="16" height="16" rx="4" fill="#e95420"/>
+  <path d="M31.5 56l3.5 3.5 6-7" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="52" y="53" width="44" height="6" rx="3" fill="#d2cbc6"/>
+  <!-- linha 2: concluída -->
+  <rect x="28" y="72" width="16" height="16" rx="4" fill="#e95420"/>
+  <path d="M31.5 80l3.5 3.5 6-7" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="52" y="77" width="36" height="6" rx="3" fill="#d2cbc6"/>
+  <!-- linha 3: pendente -->
+  <rect x="29.5" y="97.5" width="13" height="13" rx="3" fill="#ffffff" stroke="#9a918b" stroke-width="3"/>
+  <rect x="52" y="101" width="40" height="6" rx="3" fill="#77706b"/>
+</svg>

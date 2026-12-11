@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Notes Ubuntu
+Comment=Inicia o Notes Ubuntu em segundo plano na barra superior
+Exec=notes-ubuntu --background
+Icon=io.github.ronaldosnb.NotesUbuntu
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
