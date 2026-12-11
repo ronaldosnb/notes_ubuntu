@@ -4,6 +4,9 @@
 //! `~/.local/share/notes-ubuntu/tasks.json`). A gravação é atômica
 //! (arquivo temporário + `fsync` + `rename`), e um arquivo ilegível nunca é
 //! sobrescrito: ele é renomeado para `tasks.json.corrupt-<ts>` antes.
+//!
+//! O tamanho da janela fica em `$XDG_CONFIG_HOME/notes-ubuntu/window.json`
+//! (`{"width":..,"height":..}`); um arquivo inválido é só ignorado.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -11,10 +14,13 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::TaskList;
 
 const APP_DIR: &str = "notes-ubuntu";
 const FILE_NAME: &str = "tasks.json";
+const WINDOW_FILE_NAME: &str = "window.json";
 
 /// `glib::user_data_dir()/notes-ubuntu/tasks.json`.
 pub fn data_path() -> PathBuf {
@@ -49,16 +55,21 @@ pub fn load(path: &Path) -> TaskList {
 
 /// Grava a lista (JSON formatado) de forma atômica, criando os diretórios.
 pub fn save(path: &Path, list: &TaskList) -> io::Result<()> {
+    let mut json = serde_json::to_vec_pretty(list).map_err(io::Error::other)?;
+    json.push(b'\n');
+    write_atomic(path, &json)
+}
+
+/// Grava `bytes` em `path` de forma atômica (temporário + `fsync` + `rename`),
+/// criando os diretórios.
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }
-    let mut json = serde_json::to_vec_pretty(list).map_err(io::Error::other)?;
-    json.push(b'\n');
-
     let tmp = with_suffix(path, ".tmp");
     let result = (|| {
         let mut file = File::create(&tmp)?;
-        file.write_all(&json)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)
@@ -74,6 +85,76 @@ pub fn save(path: &Path, list: &TaskList) -> io::Result<()> {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+// ----- tamanho da janela -------------------------------------------------------
+
+/// Tamanho mínimo da janela (abaixo disso o layout quebra).
+pub const MIN_WINDOW_SIZE: WindowSize = WindowSize {
+    width: 360,
+    height: 420,
+};
+/// Tamanho usado na primeira execução (ou se o arquivo for inválido).
+pub const DEFAULT_WINDOW_SIZE: WindowSize = WindowSize {
+    width: 420,
+    height: 560,
+};
+/// Limite superior "são" (protege contra um arquivo editado à mão/corrompido).
+pub const MAX_WINDOW_SIZE: WindowSize = WindowSize {
+    width: 4096,
+    height: 4096,
+};
+
+/// Tamanho padrão da janela, guardado em `window.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSize {
+    pub width: i32,
+    pub height: i32,
+}
+
+impl WindowSize {
+    /// Limita a `[MIN_WINDOW_SIZE, MAX_WINDOW_SIZE]` em cada dimensão.
+    pub fn clamped(self) -> Self {
+        Self {
+            width: self.width.clamp(MIN_WINDOW_SIZE.width, MAX_WINDOW_SIZE.width),
+            height: self.height.clamp(MIN_WINDOW_SIZE.height, MAX_WINDOW_SIZE.height),
+        }
+    }
+}
+
+/// `glib::user_config_dir()/notes-ubuntu/window.json`.
+pub fn window_size_path() -> PathBuf {
+    gtk::glib::user_config_dir()
+        .join(APP_DIR)
+        .join(WINDOW_FILE_NAME)
+}
+
+/// Lê o tamanho guardado (já limitado). Arquivo ausente ou inválido:
+/// [`DEFAULT_WINDOW_SIZE`] (inválido também gera um aviso no stderr).
+pub fn load_window_size(path: &Path) -> WindowSize {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return DEFAULT_WINDOW_SIZE,
+        Err(e) => {
+            eprintln!("notes-ubuntu: não foi possível ler {}: {e}", path.display());
+            return DEFAULT_WINDOW_SIZE;
+        }
+    };
+    parse_window_size(&bytes).unwrap_or_else(|e| {
+        eprintln!("notes-ubuntu: tamanho de janela inválido em {}: {e}", path.display());
+        DEFAULT_WINDOW_SIZE
+    })
+}
+
+fn parse_window_size(bytes: &[u8]) -> Result<WindowSize, serde_json::Error> {
+    serde_json::from_slice::<WindowSize>(bytes).map(WindowSize::clamped)
+}
+
+/// Grava o tamanho (limitado) de forma atômica.
+pub fn save_window_size(path: &Path, size: WindowSize) -> io::Result<()> {
+    let mut json = serde_json::to_vec(&size.clamped()).map_err(io::Error::other)?;
+    json.push(b'\n');
+    write_atomic(path, &json)
 }
 
 /// Renomeia o arquivo ruim para `<nome>.corrupt-<ts>` (com `-N` se já existir).
@@ -228,5 +309,59 @@ mod tests {
         .unwrap();
         let mut list = load(&path);
         assert_eq!(list.add("b"), Some(8));
+    }
+
+    #[test]
+    fn window_size_path_ends_with_app_file() {
+        assert!(window_size_path().ends_with("notes-ubuntu/window.json"));
+    }
+
+    #[test]
+    fn window_size_clamps() {
+        let s = |width, height| WindowSize { width, height };
+        assert_eq!(s(500, 600).clamped(), s(500, 600));
+        assert_eq!(s(100, 100).clamped(), MIN_WINDOW_SIZE);
+        assert_eq!(s(-5, 0).clamped(), MIN_WINDOW_SIZE);
+        assert_eq!(s(99_999, 500).clamped(), s(MAX_WINDOW_SIZE.width, 500));
+        assert_eq!(s(400, i32::MAX).clamped(), s(400, MAX_WINDOW_SIZE.height));
+        assert_eq!(DEFAULT_WINDOW_SIZE.clamped(), DEFAULT_WINDOW_SIZE);
+    }
+
+    #[test]
+    fn window_size_parse() {
+        let s = |width, height| WindowSize { width, height };
+        assert_eq!(parse_window_size(br#"{"width":500,"height":700}"#).unwrap(), s(500, 700));
+        assert_eq!(parse_window_size(br#"{"width":10,"height":9000}"#).unwrap(), s(360, 4096));
+        // Campos extras são ignorados.
+        assert_eq!(
+            parse_window_size(br#"{"width":500,"height":700,"x":1}"#).unwrap(),
+            s(500, 700)
+        );
+        assert!(parse_window_size(b"").is_err());
+        assert!(parse_window_size(br#"{"width":500}"#).is_err());
+        assert!(parse_window_size(br#"{"width":"500","height":700}"#).is_err());
+        assert!(parse_window_size(br#"{"width":1e99,"height":700}"#).is_err());
+    }
+
+    #[test]
+    fn window_size_roundtrip_and_fallbacks() {
+        let tmp = TempDir::new("winsize");
+        let path = tmp.0.join("cfg").join("window.json");
+        assert_eq!(load_window_size(&path), DEFAULT_WINDOW_SIZE);
+
+        let size = WindowSize { width: 640, height: 480 };
+        save_window_size(&path, size).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"width\":640,\"height\":480}\n");
+        assert_eq!(load_window_size(&path), size);
+        assert_eq!(entries(path.parent().unwrap()), ["window.json"]);
+
+        // Inválido: tamanho padrão, e o arquivo não é renomeado.
+        fs::write(&path, b"lixo").unwrap();
+        assert_eq!(load_window_size(&path), DEFAULT_WINDOW_SIZE);
+        assert!(path.exists());
+
+        // Salvar limita.
+        save_window_size(&path, WindowSize { width: 1, height: 1 }).unwrap();
+        assert_eq!(load_window_size(&path), MIN_WINDOW_SIZE);
     }
 }

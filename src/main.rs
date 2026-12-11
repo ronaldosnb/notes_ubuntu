@@ -1,4 +1,7 @@
-//! notes-ubuntu: checklist de atividades que vive na barra superior do GNOME.
+//! notes-ubuntu: checklist de atividades aberto pela barra superior do GNOME.
+//!
+//! O ícone da barra é uma extensão do GNOME Shell que só executa
+//! `notes-ubuntu` (alternar) ao ser clicada.
 //!
 //! Contrato de linha de comando (instância única via GApplication,
 //! app id `io.github.ronaldosnb.NotesUbuntu`):
@@ -7,29 +10,30 @@
 //! - `notes-ubuntu --background` inicia sem mostrar a janela (início automático)
 //! - `notes-ubuntu --quit`       encerra a instância em execução
 //!
-//! A variável de ambiente `NOTES_UBUNTU_DATA` (caminho completo de um arquivo
-//! JSON) substitui o arquivo de dados padrão — usada em testes.
+//! Variáveis de ambiente usadas em testes (caminho completo de um arquivo JSON):
+//! - `NOTES_UBUNTU_DATA`   substitui o arquivo de dados padrão;
+//! - `NOTES_UBUNTU_CONFIG` substitui o arquivo com o tamanho da janela.
 
+mod focus_guard;
 mod model;
 mod storage;
-mod tray;
 mod window;
 
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
 
 use crate::model::TaskList;
-use crate::tray::{TrayEvent, TrayHandle};
 use crate::window::NotesWindow;
 
 pub const APP_ID: &str = "io.github.ronaldosnb.NotesUbuntu";
 
 const DATA_ENV: &str = "NOTES_UBUNTU_DATA";
+const CONFIG_ENV: &str = "NOTES_UBUNTU_CONFIG";
 
 const USAGE: &str = "\
 Uso: notes-ubuntu [OPÇÃO]
@@ -67,26 +71,18 @@ fn parse_args<S: AsRef<OsStr>>(args: &[S]) -> Result<Command, String> {
     }
 }
 
-fn data_file() -> PathBuf {
-    match std::env::var_os(DATA_ENV) {
+/// Caminho da variável de ambiente `env`, se definida e não vazia; senão `default()`.
+fn path_from_env(env: &str, default: fn() -> PathBuf) -> PathBuf {
+    match std::env::var_os(env) {
         Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => storage::data_path(),
+        _ => default(),
     }
 }
 
 /// Estado da instância primária, criado no `startup`.
 struct AppCtx {
     window: NotesWindow,
-    tray: Option<TrayHandle>,
     _hold: gio::ApplicationHoldGuard,
-}
-
-impl AppCtx {
-    fn shutdown_tray(&self) {
-        if let Some(tray) = &self.tray {
-            tray.shutdown();
-        }
-    }
 }
 
 type SharedCtx = Rc<RefCell<Option<Rc<AppCtx>>>>;
@@ -95,56 +91,17 @@ fn ctx_of(shared: &SharedCtx) -> Option<Rc<AppCtx>> {
     shared.borrow().clone()
 }
 
-fn startup(app: &adw::Application, shared: &SharedCtx) -> AppCtx {
-    let path = data_file();
+fn startup(app: &adw::Application) -> AppCtx {
+    let path = path_from_env(DATA_ENV, storage::data_path);
     let state = Rc::new(RefCell::new(storage::load(&path)));
-
-    let (tx, rx) = async_channel::unbounded();
-    let tray = match tray::spawn(tx) {
-        Ok(handle) => Some(handle),
-        Err(e) => {
-            eprintln!("notes-ubuntu: {e} (o atalho de teclado continua funcionando)");
-            None
-        }
+    let persist = move |list: &TaskList| -> Result<(), String> {
+        storage::save(&path, list).map_err(|e| e.to_string())
     };
-    if let Some(tray) = &tray {
-        tray.set_pending_count(state.borrow().pending().len());
-    }
-
-    let persist = {
-        let tray = tray.clone();
-        move |list: &TaskList| -> Result<(), String> {
-            if let Some(tray) = &tray {
-                tray.set_pending_count(list.pending().len());
-            }
-            storage::save(&path, list).map_err(|e| e.to_string())
-        }
-    };
-    let window = NotesWindow::new(app, state, Box::new(persist));
-
-    if tray.is_some() {
-        let weak_app = app.downgrade();
-        let weak_ctx: Weak<RefCell<Option<Rc<AppCtx>>>> = Rc::downgrade(shared);
-        glib::spawn_future_local(async move {
-            while let Ok(event) = rx.recv().await {
-                let (Some(app), Some(shared)) = (weak_app.upgrade(), weak_ctx.upgrade()) else {
-                    break;
-                };
-                let Some(ctx) = ctx_of(&shared) else { break };
-                match event {
-                    TrayEvent::Toggle => ctx.window.toggle(),
-                    TrayEvent::Quit => {
-                        ctx.shutdown_tray();
-                        app.quit();
-                    }
-                }
-            }
-        });
-    }
+    let size_path = path_from_env(CONFIG_ENV, storage::window_size_path);
+    let window = NotesWindow::new(app, state, Box::new(persist), size_path);
 
     AppCtx {
         window,
-        tray,
         // Mantém a instância primária viva com a janela oculta.
         _hold: app.hold(),
     }
@@ -199,7 +156,7 @@ fn main() -> glib::ExitCode {
         #[strong]
         shared,
         move |app| {
-            let ctx = startup(app, &shared);
+            let ctx = startup(app);
             shared.replace(Some(Rc::new(ctx)));
         }
     ));
@@ -223,10 +180,7 @@ fn main() -> glib::ExitCode {
             match command {
                 Command::Toggle => ctx.window.toggle(),
                 Command::Background => {}
-                Command::Quit => {
-                    ctx.shutdown_tray();
-                    app.quit();
-                }
+                Command::Quit => app.quit(),
                 Command::Help => cmdline.print_literal(USAGE),
             }
             glib::ExitCode::SUCCESS
@@ -249,7 +203,7 @@ fn main() -> glib::ExitCode {
         shared,
         move |_| {
             if let Some(ctx) = shared.take() {
-                ctx.shutdown_tray();
+                ctx.window.shutdown();
             }
         }
     ));

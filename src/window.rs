@@ -1,21 +1,27 @@
 //! Janela "modal" com o checklist (GTK4 + libadwaita).
 //!
-//! A janela é criada uma única vez e apenas mostrada/ocultada. Ela fecha com
-//! Esc, ao perder o foco (clique fora) e pelo botão de fechar do sistema.
+//! A janela é criada uma única vez e apenas mostrada/ocultada. Ela se oculta
+//! com Esc, ao perder o foco (clique fora — mas não ao ser redimensionada ou
+//! movida, ver [`crate::focus_guard`]) e pelo fechar do sistema. O botão "X"
+//! do cabeçalho encerra o app inteiro.
 //!
 //! O estado (`TaskList`) é compartilhado com o `main.rs`; cada alteração passa
-//! por [`Inner::apply`], que chama o callback de persistência (salvar + ícone
-//! da barra) e reconstrói as listas a partir do modelo.
+//! por [`Inner::apply`], que chama o callback de persistência (salvar) e
+//! reconstrói as listas a partir do modelo. O tamanho da janela é guardado ao
+//! ocultar e ao encerrar.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gdk, glib, pango};
 
+use crate::focus_guard::FocusGuard;
 use crate::model::{TaskId, TaskList};
+use crate::storage::{self, MIN_WINDOW_SIZE, WindowSize};
 
 /// Callback chamado depois de cada alteração no modelo. `Err(msg)` vira um toast.
 pub type Persist = Box<dyn Fn(&TaskList) -> Result<(), String>>;
@@ -29,6 +35,8 @@ const TOGGLE_GRACE: Duration = Duration::from_millis(400);
 const DRAG_SETTLE: Duration = Duration::from_millis(300);
 
 const CSS: &str = include_str!("style.css");
+/// Domínio das mensagens de depuração (`G_MESSAGES_DEBUG=notes-ubuntu`).
+const LOG_DOMAIN: &str = "notes-ubuntu";
 
 /// Janela principal. Clonar é barato (mesma janela).
 #[derive(Clone)]
@@ -37,9 +45,15 @@ pub struct NotesWindow {
 }
 
 impl NotesWindow {
-    pub fn new(app: &adw::Application, state: Rc<RefCell<TaskList>>, persist: Persist) -> Self {
+    /// `size_path`: arquivo JSON com o tamanho da janela.
+    pub fn new(
+        app: &adw::Application,
+        state: Rc<RefCell<TaskList>>,
+        persist: Persist,
+        size_path: PathBuf,
+    ) -> Self {
         load_css();
-        let inner = Rc::new(Inner::build(app, state, persist));
+        let inner = Rc::new(Inner::build(app, state, persist, size_path));
         inner.connect_signals();
         inner.rebuild(Focus::Keep);
         Self { inner }
@@ -63,6 +77,12 @@ impl NotesWindow {
 
     pub fn show(&self) {
         self.inner.show();
+    }
+
+    /// Chamado ao encerrar o app: salva uma edição em linha aberta e o tamanho.
+    pub fn shutdown(&self) {
+        self.inner.finish_edit(true, Focus::Keep);
+        self.inner.save_size();
     }
 }
 
@@ -90,6 +110,7 @@ struct Inner {
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
     subtitle: gtk::Label,
+    quit_button: gtk::Button,
     add_entry: gtk::Entry,
     scrolled: gtk::ScrolledWindow,
     content: gtk::Box,
@@ -119,6 +140,11 @@ struct Inner {
     drag_settling: Cell<bool>,
     drag_hot: Cell<(f64, f64)>,
     auto_hidden_at: Cell<Option<Instant>>,
+    /// Distingue "clique fora" de redimensionar/mover a própria janela.
+    focus_guard: RefCell<FocusGuard>,
+    size_path: PathBuf,
+    /// Último tamanho gravado (evita regravar o mesmo valor a cada ocultar).
+    saved_size: Cell<Option<WindowSize>>,
 }
 
 fn load_css() {
@@ -135,8 +161,13 @@ fn load_css() {
 }
 
 impl Inner {
-    fn build(app: &adw::Application, state: Rc<RefCell<TaskList>>, persist: Persist) -> Self {
-        // Cabeçalho compacto e arrastável.
+    fn build(
+        app: &adw::Application,
+        state: Rc<RefCell<TaskList>>,
+        persist: Persist,
+        size_path: PathBuf,
+    ) -> Self {
+        // Cabeçalho compacto e arrastável, com o "X" que encerra o app.
         let title = gtk::Label::builder()
             .label("Atividades")
             .xalign(0.0)
@@ -146,13 +177,28 @@ impl Inner {
             .xalign(0.0)
             .css_classes(["caption", "dim-label"])
             .build();
-        let header_box = gtk::Box::builder()
+        let titles = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(2)
+            .hexpand(true)
+            .build();
+        titles.append(&title);
+        titles.append(&subtitle);
+        let quit_button = gtk::Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text("Encerrar o Notes Ubuntu")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat", "circular", "notes-quit"])
+            .build();
+        quit_button.update_property(&[gtk::accessible::Property::Label(
+            "Encerrar o Notes Ubuntu",
+        )]);
+        let header_box = gtk::Box::builder()
+            .spacing(6)
             .css_classes(["notes-header"])
             .build();
-        header_box.append(&title);
-        header_box.append(&subtitle);
+        header_box.append(&titles);
+        header_box.append(&quit_button);
         let header = gtk::WindowHandle::builder().child(&header_box).build();
 
         let add_entry = gtk::Entry::builder()
@@ -252,11 +298,15 @@ impl Inner {
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&root));
 
+        let size = storage::load_window_size(&size_path);
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("Atividades")
-            .default_width(420)
-            .default_height(560)
+            .resizable(true)
+            .default_width(size.width)
+            .default_height(size.height)
+            .width_request(MIN_WINDOW_SIZE.width)
+            .height_request(MIN_WINDOW_SIZE.height)
             .content(&toasts)
             .build();
 
@@ -264,6 +314,7 @@ impl Inner {
             window,
             toasts,
             subtitle,
+            quit_button,
             add_entry,
             scrolled,
             content,
@@ -288,6 +339,9 @@ impl Inner {
             drag_settling: Cell::new(false),
             drag_hot: Cell::new((0.0, 0.0)),
             auto_hidden_at: Cell::new(None),
+            focus_guard: RefCell::default(),
+            size_path,
+            saved_size: Cell::new(Some(size)),
         }
     }
 
@@ -322,6 +376,49 @@ impl Inner {
         ));
         self.window.add_controller(keys);
 
+        // Botões/toques sobre a nossa superfície (fase capture na própria
+        // janela: vê também a borda de redimensionar, que não tem widget filho,
+        // e o cabeçalho arrastável). Só observa; nunca consome o evento.
+        let pointer = gtk::EventControllerLegacy::new();
+        pointer.set_propagation_phase(gtk::PropagationPhase::Capture);
+        pointer.connect_event(glib::clone!(
+            #[strong]
+            weak,
+            move |_, event| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.track_pointer(event);
+                }
+                glib::Propagation::Proceed
+            }
+        ));
+        self.window.add_controller(pointer);
+
+        // Mudanças de tamanho da superfície (redimensionar interativo).
+        self.window.connect_realize(glib::clone!(
+            #[strong]
+            weak,
+            move |window| {
+                let Some(surface) = window.surface() else { return };
+                let on_resize = glib::clone!(
+                    #[strong]
+                    weak,
+                    move |surface: &gdk::Surface| {
+                        if let Some(inner) = weak.upgrade() {
+                            glib::g_debug!(
+                                LOG_DOMAIN,
+                                "surface {}x{}",
+                                surface.width(),
+                                surface.height()
+                            );
+                            inner.focus_guard.borrow_mut().resized(Instant::now());
+                        }
+                    }
+                );
+                surface.connect_width_notify(on_resize.clone());
+                surface.connect_height_notify(on_resize);
+            }
+        ));
+
         // Clique fora: a janela deixou de ser ativa enquanto visível.
         self.window.connect_is_active_notify(glib::clone!(
             #[strong]
@@ -330,10 +427,35 @@ impl Inner {
                 let Some(inner) = weak.upgrade() else { return };
                 let active = window.is_active();
                 let was_active = inner.was_active.replace(active);
+                glib::g_debug!(LOG_DOMAIN, "is-active {was_active} -> {active}");
+                if active {
+                    inner.focus_guard.borrow_mut().focus_gained();
+                    return;
+                }
                 let dragging = inner.drag_id.get().is_some() || inner.drag_settling.get();
-                if was_active && !active && window.is_visible() && !dragging {
-                    inner.auto_hidden_at.set(Some(Instant::now()));
-                    inner.hide();
+                if !was_active || !window.is_visible() || dragging {
+                    return;
+                }
+                if !inner.focus_guard.borrow_mut().focus_lost(Instant::now()) {
+                    // Nosso próprio redimensionar/mover: continua aberta.
+                    glib::g_debug!(LOG_DOMAIN, "perda de foco ignorada (grab da janela)");
+                    return;
+                }
+                inner.auto_hidden_at.set(Some(Instant::now()));
+                inner.hide();
+            }
+        ));
+
+        // "X": encerra o app (a barra superior o inicia de novo).
+        self.quit_button.connect_clicked(glib::clone!(
+            #[strong]
+            weak,
+            move |_| {
+                let Some(inner) = weak.upgrade() else { return };
+                // Ocultar salva a edição em linha aberta e o tamanho.
+                inner.hide();
+                if let Some(app) = inner.window.application() {
+                    app.quit();
                 }
             }
         ));
@@ -387,6 +509,7 @@ impl Inner {
 
     fn show(&self) {
         self.auto_hidden_at.set(None);
+        self.focus_guard.borrow_mut().reset();
         self.window.present();
         self.add_entry.grab_focus();
     }
@@ -395,7 +518,59 @@ impl Inner {
         self.finish_edit(true, Focus::Keep);
         self.clear_drop_indicators();
         self.was_active.set(false);
+        self.focus_guard.borrow_mut().reset();
+        self.save_size();
         self.window.set_visible(false);
+    }
+
+    /// Grava o tamanho padrão atual da janela (o GTK o atualiza quando o
+    /// usuário redimensiona), se mudou. Erros só vão para o stderr.
+    fn save_size(&self) {
+        let (width, height) = self.window.default_size();
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let size = WindowSize { width, height }.clamped();
+        if self.saved_size.get() == Some(size) {
+            return;
+        }
+        match storage::save_window_size(&self.size_path, size) {
+            Ok(()) => self.saved_size.set(Some(size)),
+            Err(e) => eprintln!(
+                "notes-ubuntu: não foi possível salvar o tamanho da janela em {}: {e}",
+                self.size_path.display()
+            ),
+        }
+    }
+
+    /// Alimenta o [`FocusGuard`] com os eventos de botão/toque da janela.
+    fn track_pointer(&self, event: &gdk::Event) {
+        let now = Instant::now();
+        let mut guard = self.focus_guard.borrow_mut();
+        match event.event_type() {
+            gdk::EventType::ButtonPress | gdk::EventType::TouchBegin => {
+                glib::g_debug!(LOG_DOMAIN, "press {:?}", event.position());
+                guard.pointer_pressed(now);
+            }
+            gdk::EventType::ButtonRelease
+            | gdk::EventType::TouchEnd
+            | gdk::EventType::TouchCancel => {
+                glib::g_debug!(LOG_DOMAIN, "release");
+                guard.pointer_released(now);
+            }
+            gdk::EventType::MotionNotify | gdk::EventType::EnterNotify
+                if !event.modifier_state().intersects(
+                    gdk::ModifierType::BUTTON1_MASK
+                        | gdk::ModifierType::BUTTON2_MASK
+                        | gdk::ModifierType::BUTTON3_MASK
+                        | gdk::ModifierType::BUTTON4_MASK
+                        | gdk::ModifierType::BUTTON5_MASK,
+                ) =>
+            {
+                guard.pointer_idle();
+            }
+            _ => {}
+        }
     }
 
     // ----- modelo ------------------------------------------------------------
