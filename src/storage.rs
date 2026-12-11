@@ -4,7 +4,6 @@
 //! `~/.local/share/notes-ubuntu/tasks.json`). A gravação é atômica
 //! (arquivo temporário + `fsync` + `rename`), e um arquivo ilegível nunca é
 //! sobrescrito: ele é renomeado para `tasks.json.corrupt-<ts>` antes.
-#![allow(dead_code)] // parte da API ainda não é usada pelo main.rs
 
 use std::ffi::OsString;
 use std::fs::{self, File};
