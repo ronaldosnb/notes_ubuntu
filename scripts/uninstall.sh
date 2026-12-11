@@ -2,12 +2,13 @@
 # Remove o Notes Ubuntu do usuário atual. Os dados (tarefas) são preservados.
 #
 # Variáveis de ambiente opcionais:
-#   NOTES_UBUNTU_SKIP_GSETTINGS=1    não mexe nos atalhos do GNOME
+#   NOTES_UBUNTU_SKIP_GSETTINGS=1    não mexe nos atalhos nem nas extensões do GNOME
 set -euo pipefail
 
 APP_ID="io.github.ronaldosnb.NotesUbuntu"
 BIN_NAME="notes-ubuntu"
 SHORTCUT_NAME="Notes Ubuntu"
+EXT_UUID="notes-ubuntu@ronaldosnb.github.io"
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
@@ -17,6 +18,7 @@ CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 ICON_ROOT="$DATA_HOME/icons/hicolor"
 APPS_DIR="$DATA_HOME/applications"
 AUTOSTART_DIR="$CONFIG_HOME/autostart"
+EXT_DIR="$DATA_HOME/gnome-shell/extensions/$EXT_UUID"
 BIN="$BIN_DIR/$BIN_NAME"
 USER_DATA="$DATA_HOME/$BIN_NAME"
 
@@ -54,7 +56,23 @@ else
     warn "gsettings ou python3 não encontrado; atalho de teclado não removido."
 fi
 
-# 3. Arquivos instalados ------------------------------------------------------
+# 3. Extensão do GNOME Shell --------------------------------------------------
+if [[ "${NOTES_UBUNTU_SKIP_GSETTINGS:-0}" != "1" ]]; then
+    info "Desativando extensão $EXT_UUID"
+    if command -v gnome-extensions >/dev/null 2>&1; then
+        gnome-extensions disable "$EXT_UUID" >/dev/null 2>&1 || true
+    fi
+    if command -v gsettings >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        python3 "$ROOT/scripts/gnome_extension.py" disable "$EXT_UUID" \
+            || warn "não foi possível remover a extensão da lista de extensões ativas."
+    fi
+fi
+if [[ -d "$EXT_DIR" ]]; then
+    info "Removendo extensão em $EXT_DIR"
+    rm -rf -- "$EXT_DIR"
+fi
+
+# 4. Arquivos instalados ------------------------------------------------------
 info "Removendo arquivos instalados"
 rm -f -- \
     "$BIN" \
@@ -70,7 +88,7 @@ if [[ -d "$APPS_DIR" ]] && command -v update-desktop-database >/dev/null 2>&1; t
     update-desktop-database -q "$APPS_DIR" >/dev/null 2>&1 || true
 fi
 
-# 4. Resumo -------------------------------------------------------------------
+# 5. Resumo -------------------------------------------------------------------
 echo
 echo "Notes Ubuntu removido."
 if [[ -d "$USER_DATA" ]]; then

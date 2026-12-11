@@ -8,5 +8,5 @@ Icon=io.github.ronaldosnb.NotesUbuntu
 Terminal=false
 Categories=Utility;
 Keywords=tarefas;checklist;lista;notas;todo;afazeres;
-StartupNotify=false
+StartupNotify=true
 SingleMainWindow=true

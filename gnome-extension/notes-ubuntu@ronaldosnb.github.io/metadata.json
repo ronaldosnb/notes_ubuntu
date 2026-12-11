@@ -1,0 +1,9 @@
+{
+  "uuid": "notes-ubuntu@ronaldosnb.github.io",
+  "name": "Notes Ubuntu",
+  "description": "Ícone do Notes Ubuntu na barra superior: um clique abre ou fecha a lista de tarefas.",
+  "shell-version": [
+    "50"
+  ],
+  "url": "https://github.com/ronaldosnb/notes_ubuntu"
+}

@@ -4,13 +4,14 @@
 # Variáveis de ambiente opcionais:
 #   NOTES_UBUNTU_SHORTCUT=<atalho>   atalho global (padrão: <Super><Alt>n)
 #   NOTES_UBUNTU_SKIP_BUILD=1        não roda `cargo build` (usa o binário existente)
-#   NOTES_UBUNTU_SKIP_GSETTINGS=1    não registra o atalho no GNOME
+#   NOTES_UBUNTU_SKIP_GSETTINGS=1    não registra o atalho nem ativa a extensão no GNOME
 set -euo pipefail
 
 APP_ID="io.github.ronaldosnb.NotesUbuntu"
 BIN_NAME="notes-ubuntu"
 SHORTCUT_NAME="Notes Ubuntu"
 SHORTCUT="${NOTES_UBUNTU_SHORTCUT:-<Super><Alt>n}"
+EXT_UUID="notes-ubuntu@ronaldosnb.github.io"
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
@@ -20,10 +21,16 @@ CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 ICON_ROOT="$DATA_HOME/icons/hicolor"
 APPS_DIR="$DATA_HOME/applications"
 AUTOSTART_DIR="$CONFIG_HOME/autostart"
+EXT_SRC="$ROOT/gnome-extension/$EXT_UUID"
+EXT_DIR="$DATA_HOME/gnome-shell/extensions/$EXT_UUID"
 BIN="$BIN_DIR/$BIN_NAME"
 
 ICONS=(
     "scalable/apps/$APP_ID.svg"
+)
+# Ícone simbólico do antigo ícone de bandeja (StatusNotifierItem); hoje a
+# extensão do GNOME Shell traz a sua própria cópia.
+OLD_ICONS=(
     "symbolic/apps/$BIN_NAME-symbolic.svg"
 )
 
@@ -93,6 +100,9 @@ info "Instalando ícones em $ICON_ROOT"
 for icon in "${ICONS[@]}"; do
     install -Dm644 "$ROOT/assets/icons/hicolor/$icon" "$ICON_ROOT/$icon"
 done
+for icon in "${OLD_ICONS[@]}"; do
+    rm -f -- "$ICON_ROOT/$icon"
+done
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -q -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
 fi
@@ -105,7 +115,51 @@ if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q "$APPS_DIR" >/dev/null 2>&1 || true
 fi
 
-# 5. Atalho de teclado global -------------------------------------------------
+# 5. Extensão do GNOME Shell (ícone na barra superior) ------------------------
+[[ -f "$EXT_SRC/metadata.json" && -f "$EXT_SRC/extension.js" ]] \
+    || die "extensão não encontrada em $EXT_SRC"
+
+# O Shell em execução já conhece a extensão? (Só relê a pasta no login.)
+ext_known=0
+if command -v gnome-extensions >/dev/null 2>&1 \
+    && gnome-extensions info "$EXT_UUID" >/dev/null 2>&1; then
+    ext_known=1
+fi
+
+info "Instalando extensão do GNOME Shell em $EXT_DIR"
+mkdir -p "$(dirname -- "$EXT_DIR")"
+ext_tmp="$(mktemp -d "$(dirname -- "$EXT_DIR")/.$EXT_UUID.XXXXXX")"
+cp -R -- "$EXT_SRC/." "$ext_tmp/"
+chmod -R u=rwX,go=rX "$ext_tmp"
+rm -rf -- "$EXT_DIR"
+mv -- "$ext_tmp" "$EXT_DIR"
+
+ext_status="não ativada"
+ext_enabled=0
+if [[ "${NOTES_UBUNTU_SKIP_GSETTINGS:-0}" == "1" ]]; then
+    ext_status="instalada, não ativada (NOTES_UBUNTU_SKIP_GSETTINGS=1); ative com: gnome-extensions enable $EXT_UUID"
+else
+    info "Ativando extensão $EXT_UUID"
+    # Funciona quando o Shell já conhece a extensão; numa primeira instalação
+    # no Wayland falha, então a ativação também é gravada no gsettings e vale
+    # a partir do próximo login.
+    if command -v gnome-extensions >/dev/null 2>&1 \
+        && gnome-extensions enable "$EXT_UUID" >/dev/null 2>&1; then
+        ext_enabled=1
+    fi
+    if command -v gsettings >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        if python3 "$ROOT/scripts/gnome_extension.py" enable "$EXT_UUID"; then
+            ext_enabled=1
+        fi
+    fi
+    if [[ "$ext_enabled" == "1" ]]; then
+        ext_status="ativada"
+    else
+        warn "não foi possível ativar a extensão; ative-a no app Extensões ou com: gnome-extensions enable $EXT_UUID"
+    fi
+fi
+
+# 6. Atalho de teclado global -------------------------------------------------
 shortcut_status="não configurado"
 if [[ "${NOTES_UBUNTU_SKIP_GSETTINGS:-0}" == "1" ]]; then
     shortcut_status="ignorado (NOTES_UBUNTU_SKIP_GSETTINGS=1)"
@@ -121,7 +175,7 @@ else
     fi
 fi
 
-# 6. Reinicia a instância em execução -----------------------------------------
+# 7. Reinicia a instância em execução -----------------------------------------
 restarted=0
 if [[ "$was_running" == "1" ]]; then
     info "Reiniciando a instância em execução"
@@ -139,15 +193,26 @@ if [[ "$was_running" == "1" ]]; then
     fi
 fi
 
-# 7. Resumo -------------------------------------------------------------------
+# 8. Resumo -------------------------------------------------------------------
 echo
 echo "Notes Ubuntu instalado com sucesso."
 echo "  Binário:           $BIN"
 echo "  Lançador:          $APPS_DIR/$APP_ID.desktop"
 echo "  Início automático: $AUTOSTART_DIR/$BIN_NAME-autostart.desktop"
+echo "  Extensão:          $EXT_DIR ($ext_status)"
 echo "  Atalho:            $shortcut_status"
 if [[ "$restarted" == "1" ]]; then
     echo "  O app foi reiniciado com a nova versão."
 elif [[ "$was_running" == "0" ]]; then
     echo "  Para iniciar agora: abra \"Notes Ubuntu\" no menu de aplicativos (ou rode '$BIN')."
+fi
+echo
+if [[ "$ext_known" == "0" ]]; then
+    echo "  IMPORTANTE: na primeira instalação, saia da sessão e entre de novo"
+    echo "  (logout/login) para o ícone aparecer na barra superior (Wayland)."
+else
+    echo "  Mudanças na extensão do ícone passam a valer no próximo login."
+fi
+if [[ "$shortcut_status" == "$SHORTCUT" ]]; then
+    echo "  O atalho $SHORTCUT já funciona agora, sem precisar sair da sessão."
 fi
