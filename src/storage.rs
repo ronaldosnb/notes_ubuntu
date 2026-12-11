@@ -252,7 +252,7 @@ mod tests {
         save(&path, &list).unwrap();
         assert_eq!(entries(path.parent().unwrap()), ["tasks.json"]);
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("\n  \"version\": 1"), "não é JSON formatado: {text}");
+        assert!(text.contains("\n  \"version\": 2"), "não é JSON formatado: {text}");
 
         let loaded = load(&path);
         assert_eq!(loaded, list);
@@ -309,6 +309,45 @@ mod tests {
         .unwrap();
         let mut list = load(&path);
         assert_eq!(list.add("b"), Some(8));
+    }
+
+    #[test]
+    fn version_1_file_loads_and_resaves_as_version_2() {
+        let tmp = TempDir::new("v1");
+        let path = tmp.0.join("tasks.json");
+        let v1 = r#"{
+  "version": 1,
+  "next_id": 3,
+  "pending": [
+    {"id": 1, "text": "pendente", "created_at": 10, "completed_at": null}
+  ],
+  "done": [
+    {"id": 2, "text": "feita", "created_at": 11, "completed_at": 12}
+  ]
+}
+"#;
+        fs::write(&path, v1).unwrap();
+        let mut list = load(&path);
+        assert_eq!(entries(&tmp.0), ["tasks.json"], "não pode virar backup");
+        assert_eq!(list.pending()[0].text, "pendente");
+        assert_eq!(list.done()[0].completed_at, Some(12));
+        assert_eq!(list.pending()[0].priority, crate::model::Priority::Baixa);
+        assert!(list.categories().is_empty());
+
+        save(&path, &list).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["version"], 2);
+        assert_eq!(v["pending"][0]["priority"], "baixa");
+        assert!(v["pending"][0].get("description").is_none());
+        assert_eq!(load(&path), list);
+
+        // Os campos novos sobrevivem a salvar/carregar.
+        let id = list.pending()[0].id;
+        list.set_category(id, Some("Casa"));
+        list.set_due(id, Some("2026-12-25"));
+        list.set_description(id, "texto\n![imagem](abc.png)");
+        save(&path, &list).unwrap();
+        assert_eq!(load(&path), list);
     }
 
     #[test]

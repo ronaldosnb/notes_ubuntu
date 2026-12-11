@@ -16,6 +16,7 @@
 
 mod expand;
 mod focus_guard;
+mod images;
 mod model;
 mod storage;
 mod window;

@@ -6,18 +6,61 @@
 //!
 //! Invariantes (garantidas pela API e restauradas por [`TaskList::normalize`]):
 //! - IDs são únicos entre as duas listas e sempre menores que `next_id`;
-//! - `completed_at` é `Some(..)` se e somente se a atividade está em `done`.
+//! - `completed_at` é `Some(..)` se e somente se a atividade está em `done`;
+//! - `due`, se presente, é uma data válida `AAAA-MM-DD`;
+//! - toda categoria usada por uma atividade está em `categories` (com a mesma
+//!   grafia), e `categories` não tem repetidas (ignorando maiúsculas) e está
+//!   ordenada.
 #![allow(dead_code)] // parte da API ainda não é usada pelo main.rs
 
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub type TaskId = u64;
 
 /// Versão atual do formato JSON.
-pub const FORMAT_VERSION: u32 = 1;
+///
+/// - 1: `id`, `text`, `created_at`, `completed_at`;
+/// - 2: + `priority`, `due`, `category`, `description` nas atividades e
+///   `categories` na lista (arquivos da versão 1 carregam com os padrões).
+pub const FORMAT_VERSION: u32 = 2;
+
+/// Prioridade de uma atividade. JSON: `"baixa"`, `"media"`, `"alta"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    #[default]
+    Baixa,
+    Media,
+    Alta,
+}
+
+impl Priority {
+    /// Da menor para a maior.
+    pub const ALL: [Priority; 3] = [Priority::Baixa, Priority::Media, Priority::Alta];
+
+    /// Nome para exibir ("Baixa", "Média", "Alta").
+    pub fn label(self) -> &'static str {
+        match self {
+            Priority::Baixa => "Baixa",
+            Priority::Media => "Média",
+            Priority::Alta => "Alta",
+        }
+    }
+}
+
+/// Aceita qualquer valor: o que não for uma prioridade conhecida vira o padrão,
+/// para um arquivo editado à mão não invalidar a lista inteira.
+fn lenient_priority<'de, D: Deserializer<'de>>(d: D) -> Result<Priority, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(match value.as_str() {
+        Some("media") => Priority::Media,
+        Some("alta") => Priority::Alta,
+        _ => Priority::Baixa,
+    })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
@@ -28,6 +71,17 @@ pub struct Task {
     /// `Some(..)` se e somente se a atividade está em `done`.
     #[serde(default)]
     pub completed_at: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_priority")]
+    pub priority: Priority,
+    /// Data de entrega `AAAA-MM-DD` (sempre válida; veja [`parse_date`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    /// Sempre presente em [`TaskList::categories`], com a mesma grafia.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Texto livre; cada imagem ocupa uma linha própria (veja `crate::images`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
 }
 
 /// Devolvido por [`TaskList::remove`], para a UI oferecer "Desfazer".
@@ -48,6 +102,9 @@ pub struct TaskList {
     pending: Vec<Task>,
     #[serde(default)]
     done: Vec<Task>,
+    /// Categorias conhecidas (para reuso), ordenadas; veja [`TaskList::categories`].
+    #[serde(default)]
+    categories: Vec<String>,
 }
 
 fn default_version() -> u32 {
@@ -61,6 +118,7 @@ impl Default for TaskList {
             next_id: 1,
             pending: Vec::new(),
             done: Vec::new(),
+            categories: Vec::new(),
         }
     }
 }
@@ -111,6 +169,10 @@ impl TaskList {
             text: text.to_owned(),
             created_at: now,
             completed_at: None,
+            priority: Priority::default(),
+            due: None,
+            category: None,
+            description: String::new(),
         });
         Some(id)
     }
@@ -147,12 +209,7 @@ impl TaskList {
         if text.is_empty() {
             return false;
         }
-        match self
-            .pending
-            .iter_mut()
-            .chain(self.done.iter_mut())
-            .find(|t| t.id == id)
-        {
+        match self.task_mut(id) {
             Some(task) => {
                 if task.text != text {
                     task.text = text.to_owned();
@@ -195,6 +252,7 @@ impl TaskList {
             return;
         }
         self.bump_next_id(task.id);
+        register_task_category(&mut self.categories, &mut task);
         let list = if was_done {
             task.completed_at.get_or_insert(task.created_at);
             &mut self.done
@@ -231,14 +289,16 @@ impl TaskList {
                 continue;
             }
             self.bump_next_id(task.id);
+            register_task_category(&mut self.categories, &mut task);
             task.completed_at.get_or_insert(task.created_at);
             self.done.push(task);
         }
     }
 
     /// Restaura as invariantes depois de carregar de disco: versão atual,
-    /// `next_id` acima de todos os ids, ids duplicados renumerados e
-    /// `completed_at` coerente com a lista onde a atividade está.
+    /// `next_id` acima de todos os ids, ids duplicados renumerados,
+    /// `completed_at` coerente com a lista onde a atividade está, `due`
+    /// inválido descartado e categorias normalizadas/registradas/sem repetição.
     pub fn normalize(&mut self) {
         self.version = FORMAT_VERSION;
         let max_id = self
@@ -267,6 +327,117 @@ impl TaskList {
         for task in &mut self.done {
             task.completed_at.get_or_insert(task.created_at);
         }
+
+        let known = std::mem::take(&mut self.categories);
+        for name in known {
+            if let Some(name) = normalize_category(&name) {
+                register_category(&mut self.categories, name);
+            }
+        }
+        for task in self.pending.iter_mut().chain(self.done.iter_mut()) {
+            if task.due.as_deref().is_some_and(|d| parse_date(d).is_none()) {
+                task.due = None;
+            }
+            task.category = task.category.as_deref().and_then(normalize_category);
+            register_task_category(&mut self.categories, task);
+        }
+    }
+
+    // ----- detalhes da atividade ------------------------------------------------
+
+    /// Altera a prioridade (pendente ou concluída). `false` se o id não existe.
+    pub fn set_priority(&mut self, id: TaskId, priority: Priority) -> bool {
+        match self.task_mut(id) {
+            Some(task) => {
+                task.priority = priority;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Define (`Some("AAAA-MM-DD")`) ou remove (`None`) a data de entrega.
+    /// Data inválida (formato estrito, sem espaços; veja [`parse_date`]) ou id
+    /// inexistente: `false`, sem alterar nada.
+    pub fn set_due(&mut self, id: TaskId, due: Option<&str>) -> bool {
+        if due.is_some_and(|d| parse_date(d).is_none()) {
+            return false;
+        }
+        match self.task_mut(id) {
+            Some(task) => {
+                task.due = due.map(str::to_owned);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Define ou remove a categoria. O nome é normalizado (pontas aparadas,
+    /// espaços internos reduzidos a um); vazio equivale a `None`. Um nome novo
+    /// entra em [`categories`](Self::categories); um que já existe (ignorando
+    /// maiúsculas) reaproveita a grafia existente. `false` se o id não existe.
+    pub fn set_category(&mut self, id: TaskId, category: Option<&str>) -> bool {
+        if self.get(id).is_none() {
+            return false;
+        }
+        let category = category
+            .and_then(normalize_category)
+            .map(|name| register_category(&mut self.categories, name));
+        if let Some(task) = self.task_mut(id) {
+            task.category = category;
+        }
+        true
+    }
+
+    /// Categorias conhecidas, em ordem alfabética (sem diferenciar maiúsculas
+    /// nem acentos comuns).
+    pub fn categories(&self) -> &[String] {
+        &self.categories
+    }
+
+    /// Registra uma categoria sem atribuí-la a nenhuma atividade. Devolve a
+    /// grafia guardada (a existente, se já havia), ou `None` se o nome é vazio.
+    pub fn add_category(&mut self, name: &str) -> Option<String> {
+        normalize_category(name).map(|name| register_category(&mut self.categories, name))
+    }
+
+    /// Remove a categoria (ignorando maiúsculas) da lista e das atividades que a
+    /// usam. Devolve quantas atividades foram alteradas.
+    pub fn remove_category(&mut self, name: &str) -> usize {
+        let Some(key) = normalize_category(name).map(|n| n.to_lowercase()) else {
+            return 0;
+        };
+        self.categories.retain(|c| c.to_lowercase() != key);
+        let mut affected = 0;
+        for task in self.pending.iter_mut().chain(self.done.iter_mut()) {
+            if task.category.as_ref().is_some_and(|c| c.to_lowercase() == key) {
+                task.category = None;
+                affected += 1;
+            }
+        }
+        affected
+    }
+
+    /// Altera a descrição, guardada como veio exceto pelos espaços/quebras de
+    /// linha no final. `false` se o id não existe.
+    pub fn set_description(&mut self, id: TaskId, description: &str) -> bool {
+        let description = description.trim_end();
+        match self.task_mut(id) {
+            Some(task) => {
+                if task.description != description {
+                    task.description = description.to_owned();
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn task_mut(&mut self, id: TaskId) -> Option<&mut Task> {
+        self.pending
+            .iter_mut()
+            .chain(self.done.iter_mut())
+            .find(|t| t.id == id)
     }
 
     fn alloc_id(&mut self) -> TaskId {
@@ -284,6 +455,90 @@ impl TaskList {
 
 fn position(list: &[Task], id: TaskId) -> Option<usize> {
     list.iter().position(|t| t.id == id)
+}
+
+// ----- categorias ---------------------------------------------------------------
+
+/// Apara as pontas e reduz espaços internos a um só; `None` se ficar vazio.
+fn normalize_category(name: &str) -> Option<String> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!name.is_empty()).then_some(name)
+}
+
+/// Garante `name` (já normalizado) em `categories`, mantendo a ordem, e devolve
+/// a grafia guardada (a existente, se já havia uma igual ignorando maiúsculas).
+fn register_category(categories: &mut Vec<String>, name: String) -> String {
+    let key = name.to_lowercase();
+    if let Some(existing) = categories.iter().find(|c| c.to_lowercase() == key) {
+        return existing.clone();
+    }
+    categories.push(name.clone());
+    categories.sort_by(|a, b| {
+        category_sort_key(a)
+            .cmp(&category_sort_key(b))
+            .then_with(|| a.cmp(b))
+    });
+    name
+}
+
+/// Registra a categoria da atividade (já normalizada) e ajusta sua grafia.
+fn register_task_category(categories: &mut Vec<String>, task: &mut Task) {
+    if let Some(name) = task.category.take() {
+        task.category = Some(register_category(categories, name));
+    }
+}
+
+/// Chave de ordenação: minúsculas, sem os acentos usuais do português.
+fn category_sort_key(name: &str) -> String {
+    name.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            c => c,
+        })
+        .collect()
+}
+
+// ----- datas ----------------------------------------------------------------------
+
+/// Interpreta estritamente `AAAA-MM-DD` (4+2+2 dígitos, ano >= 1) como uma data
+/// real do calendário gregoriano. Devolve `(ano, mês, dia)`.
+pub fn parse_date(s: &str) -> Option<(i32, u32, u32)> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let num = |digits: &[u8]| {
+        digits.iter().try_fold(0u32, |acc, &c| {
+            c.is_ascii_digit().then(|| acc * 10 + u32::from(c - b'0'))
+        })
+    };
+    let (year, month, day) = (num(&b[0..4])?, num(&b[5..7])?, num(&b[8..10])?);
+    if year == 0 || !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    Some((year as i32, month, day))
+}
+
+/// `AAAA-MM-DD` -> `dd/mm/aaaa`; `None` se a data é inválida.
+pub fn format_date_br(s: &str) -> Option<String> {
+    let (year, month, day) = parse_date(s)?;
+    Some(format!("{day:02}/{month:02}/{year:04}"))
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 #[cfg(test)]
@@ -466,7 +721,7 @@ mod tests {
         let (mut list, ids) = list_with(&["a", "b"]);
         list.set_done_at(ids[1], true, 200);
         let v: serde_json::Value = serde_json::to_value(&list).unwrap();
-        assert_eq!(v["version"], 1);
+        assert_eq!(v["version"], 2);
         assert_eq!(v["next_id"], 3);
         assert_eq!(v["pending"][0]["text"], "a");
         assert_eq!(v["pending"][0]["completed_at"], serde_json::Value::Null);
@@ -526,5 +781,272 @@ mod tests {
         assert_eq!(list.done()[0].completed_at, Some(7));
         let new = list.add("d").unwrap();
         assert!(!all.contains(&new));
+    }
+
+    // ----- versão 2: detalhes ------------------------------------------------------
+
+    #[test]
+    fn new_task_has_default_details() {
+        let (list, ids) = list_with(&["a"]);
+        let t = list.get(ids[0]).unwrap();
+        assert_eq!(t.priority, Priority::Baixa);
+        assert_eq!(t.due, None);
+        assert_eq!(t.category, None);
+        assert_eq!(t.description, "");
+        assert!(list.categories().is_empty());
+    }
+
+    #[test]
+    fn priority_helpers_and_json() {
+        assert_eq!(Priority::default(), Priority::Baixa);
+        assert_eq!(Priority::ALL, [Priority::Baixa, Priority::Media, Priority::Alta]);
+        assert_eq!(Priority::Media.label(), "Média");
+        assert_eq!(serde_json::to_value(Priority::Media).unwrap(), "media");
+        assert_eq!(serde_json::to_value(Priority::Alta).unwrap(), "alta");
+        assert_eq!(serde_json::to_value(Priority::Baixa).unwrap(), "baixa");
+    }
+
+    #[test]
+    fn set_priority_pending_and_done() {
+        let (mut list, ids) = list_with(&["a", "b"]);
+        list.set_done_at(ids[1], true, 200);
+        assert!(list.set_priority(ids[0], Priority::Alta));
+        assert!(list.set_priority(ids[1], Priority::Media));
+        assert_eq!(list.get(ids[0]).unwrap().priority, Priority::Alta);
+        assert_eq!(list.get(ids[1]).unwrap().priority, Priority::Media);
+        assert!(!list.set_priority(999, Priority::Alta));
+    }
+
+    #[test]
+    fn parse_date_validation() {
+        assert_eq!(parse_date("2024-02-29"), Some((2024, 2, 29)));
+        assert_eq!(parse_date("2000-02-29"), Some((2000, 2, 29)));
+        assert_eq!(parse_date("2026-12-31"), Some((2026, 12, 31)));
+        assert_eq!(parse_date("0001-01-01"), Some((1, 1, 1)));
+        for bad in [
+            "2023-02-29",
+            "1900-02-29",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-04-31",
+            "2026-01-00",
+            "2026-01-32",
+            "0000-01-01",
+            "2026-1-5",
+            "2026-01-5",
+            "26-01-05",
+            " 2026-01-05",
+            "2026-01-05 ",
+            "2026/01/05",
+            "2026-01-05T00",
+            "+026-01-05",
+            "2026-0a-05",
+            "２０２６-01-05",
+            "",
+        ] {
+            assert_eq!(parse_date(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn format_date_br_works() {
+        assert_eq!(format_date_br("2026-03-07").as_deref(), Some("07/03/2026"));
+        assert_eq!(format_date_br("2024-02-29").as_deref(), Some("29/02/2024"));
+        assert_eq!(format_date_br("2023-02-29"), None);
+        assert_eq!(format_date_br("lixo"), None);
+    }
+
+    #[test]
+    fn set_due_validates() {
+        let (mut list, ids) = list_with(&["a"]);
+        let id = ids[0];
+        assert!(list.set_due(id, Some("2024-02-29")));
+        assert_eq!(list.get(id).unwrap().due.as_deref(), Some("2024-02-29"));
+        for bad in ["2023-02-29", "2026-13-01", "2026-1-5", ""] {
+            assert!(!list.set_due(id, Some(bad)), "{bad:?}");
+            assert_eq!(list.get(id).unwrap().due.as_deref(), Some("2024-02-29"));
+        }
+        assert!(list.set_due(id, None));
+        assert_eq!(list.get(id).unwrap().due, None);
+        assert!(!list.set_due(999, Some("2026-01-01")));
+        assert!(!list.set_due(999, None));
+    }
+
+    #[test]
+    fn set_category_normalizes_and_registers() {
+        let (mut list, ids) = list_with(&["a", "b", "c"]);
+        assert!(list.set_category(ids[0], Some("  Casa   e\tjardim ")));
+        assert_eq!(list.get(ids[0]).unwrap().category.as_deref(), Some("Casa e jardim"));
+        assert_eq!(list.categories(), ["Casa e jardim"]);
+
+        // Mesmo nome com outra capitalização reaproveita a grafia existente.
+        assert!(list.set_category(ids[1], Some("CASA E JARDIM")));
+        assert_eq!(list.get(ids[1]).unwrap().category.as_deref(), Some("Casa e jardim"));
+        assert_eq!(list.categories(), ["Casa e jardim"]);
+
+        // Vazio equivale a None.
+        assert!(list.set_category(ids[1], Some("   ")));
+        assert_eq!(list.get(ids[1]).unwrap().category, None);
+        assert!(list.set_category(ids[0], None));
+        assert_eq!(list.get(ids[0]).unwrap().category, None);
+        // A categoria continua disponível para reuso.
+        assert_eq!(list.categories(), ["Casa e jardim"]);
+
+        assert!(!list.set_category(999, Some("Nova")));
+        assert_eq!(list.categories(), ["Casa e jardim"]);
+    }
+
+    #[test]
+    fn categories_sorted_case_and_accent_insensitive() {
+        let (mut list, ids) = list_with(&["a"]);
+        for name in ["trabalho", "Escola", "Ética", "alfa", "Zeta", "ônibus"] {
+            assert!(list.set_category(ids[0], Some(name)));
+        }
+        assert_eq!(
+            list.categories(),
+            ["alfa", "Escola", "Ética", "ônibus", "trabalho", "Zeta"]
+        );
+        assert_eq!(list.add_category(" ESCOLA ").as_deref(), Some("Escola"));
+        assert_eq!(list.add_category("Beta").as_deref(), Some("Beta"));
+        assert_eq!(list.add_category("  "), None);
+        assert_eq!(list.categories().len(), 7);
+        assert_eq!(list.categories()[1], "Beta");
+    }
+
+    #[test]
+    fn category_survives_task_deletion_and_remove_category() {
+        let (mut list, ids) = list_with(&["a", "b", "c"]);
+        list.set_category(ids[0], Some("Casa"));
+        list.set_category(ids[1], Some("casa"));
+        list.set_category(ids[2], Some("Trabalho"));
+        list.set_done_at(ids[1], true, 200);
+
+        list.remove(ids[2]).unwrap();
+        assert_eq!(list.categories(), ["Casa", "Trabalho"]);
+
+        assert_eq!(list.remove_category("  CASA "), 2);
+        assert_eq!(list.categories(), ["Trabalho"]);
+        assert_eq!(list.get(ids[0]).unwrap().category, None);
+        assert_eq!(list.get(ids[1]).unwrap().category, None);
+        assert_eq!(list.remove_category("Trabalho"), 0);
+        assert!(list.categories().is_empty());
+        assert_eq!(list.remove_category("inexistente"), 0);
+        assert_eq!(list.remove_category(""), 0);
+    }
+
+    #[test]
+    fn restore_reregisters_category() {
+        let (mut list, ids) = list_with(&["a", "b"]);
+        list.set_category(ids[0], Some("Casa"));
+        list.set_category(ids[1], Some("Rua"));
+        list.set_done_at(ids[1], true, 200);
+        let removed = list.remove(ids[0]).unwrap();
+        list.remove_category("Casa");
+        list.restore(removed);
+        assert_eq!(list.get(ids[0]).unwrap().category.as_deref(), Some("Casa"));
+        assert_eq!(list.categories(), ["Casa", "Rua"]);
+
+        let cleared = list.clear_done();
+        list.remove_category("rua");
+        list.restore_done(cleared);
+        assert_eq!(list.get(ids[1]).unwrap().category.as_deref(), Some("Rua"));
+        assert_eq!(list.categories(), ["Casa", "Rua"]);
+    }
+
+    #[test]
+    fn set_description_trims_end_only() {
+        let (mut list, ids) = list_with(&["a"]);
+        let text = "  linha 1\n\n  linha 2  \n![imagem](abc.png)\n \n\t";
+        assert!(list.set_description(ids[0], text));
+        assert_eq!(
+            list.get(ids[0]).unwrap().description,
+            "  linha 1\n\n  linha 2  \n![imagem](abc.png)"
+        );
+        assert!(list.set_description(ids[0], "   "));
+        assert_eq!(list.get(ids[0]).unwrap().description, "");
+        assert!(!list.set_description(999, "x"));
+    }
+
+    #[test]
+    fn task_json_omits_empty_details() {
+        let (mut list, ids) = list_with(&["a", "b"]);
+        let v = serde_json::to_value(&list).unwrap();
+        let t = &v["pending"][0];
+        assert_eq!(t["priority"], "baixa");
+        assert!(t.get("due").is_none());
+        assert!(t.get("category").is_none());
+        assert!(t.get("description").is_none());
+        assert_eq!(v["categories"], serde_json::json!([]));
+
+        list.set_priority(ids[1], Priority::Alta);
+        list.set_due(ids[1], Some("2026-12-25"));
+        list.set_category(ids[1], Some("Casa"));
+        list.set_description(ids[1], "texto\n![imagem](abc.png)");
+        let v = serde_json::to_value(&list).unwrap();
+        let t = &v["pending"][1];
+        assert_eq!(t["priority"], "alta");
+        assert_eq!(t["due"], "2026-12-25");
+        assert_eq!(t["category"], "Casa");
+        assert_eq!(t["description"], "texto\n![imagem](abc.png)");
+        assert_eq!(v["categories"], serde_json::json!(["Casa"]));
+
+        let back: TaskList = serde_json::from_value(v).unwrap();
+        assert_eq!(back, list);
+    }
+
+    #[test]
+    fn version_1_json_migrates() {
+        let json = r#"{
+            "version": 1,
+            "next_id": 3,
+            "pending": [{"id": 1, "text": "a", "created_at": 10, "completed_at": null}],
+            "done": [{"id": 2, "text": "b", "created_at": 11, "completed_at": 12}]
+        }"#;
+        let mut list: TaskList = serde_json::from_str(json).unwrap();
+        list.normalize();
+        assert_eq!(list.version, 2);
+        assert!(list.categories().is_empty());
+        for t in list.pending().iter().chain(list.done()) {
+            assert_eq!(t.priority, Priority::Baixa);
+            assert_eq!((t.due.as_ref(), t.category.as_ref()), (None, None));
+            assert_eq!(t.description, "");
+        }
+        let v = serde_json::to_value(&list).unwrap();
+        assert_eq!(v["version"], 2);
+    }
+
+    #[test]
+    fn normalize_cleans_details() {
+        let json = r#"{"version":2,"next_id":5,
+            "categories": ["  casa ", "Casa", "", "Trabalho", "trabalho"],
+            "pending": [
+                {"id": 1, "text": "a", "created_at": 1, "due": "2023-02-29",
+                 "category": "CASA", "priority": "urgente"},
+                {"id": 2, "text": "b", "created_at": 1, "due": "2024-02-29",
+                 "category": "  Nova   categoria ", "priority": "alta"},
+                {"id": 3, "text": "c", "created_at": 1, "category": "   ", "priority": 3}
+            ],
+            "done": [{"id": 4, "text": "d", "created_at": 1, "completed_at": 2,
+                      "due": "amanhã", "category": "Ética", "priority": "media"}]}"#;
+        let mut list: TaskList = serde_json::from_str(json).unwrap();
+        list.normalize();
+        assert_eq!(list.categories(), ["casa", "Ética", "Nova categoria", "Trabalho"]);
+        let get = |id| list.get(id).unwrap();
+        assert_eq!(get(1).due, None);
+        assert_eq!(get(1).category.as_deref(), Some("casa"));
+        assert_eq!(get(1).priority, Priority::Baixa);
+        assert_eq!(get(2).due.as_deref(), Some("2024-02-29"));
+        assert_eq!(get(2).category.as_deref(), Some("Nova categoria"));
+        assert_eq!(get(2).priority, Priority::Alta);
+        assert_eq!(get(3).category, None);
+        assert_eq!(get(3).priority, Priority::Baixa);
+        assert_eq!(get(4).due, None);
+        assert_eq!(get(4).category.as_deref(), Some("Ética"));
+        assert_eq!(get(4).priority, Priority::Media);
+
+        // Idempotente.
+        let before = list.clone();
+        list.normalize();
+        assert_eq!(list, before);
     }
 }
