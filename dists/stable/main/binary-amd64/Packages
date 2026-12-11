@@ -1,0 +1,24 @@
+Package: notes-ubuntu
+Architecture: amd64
+Version: 0.1.0-1
+Priority: optional
+Section: utils
+Maintainer: ronaldosnb <ronaldosnb@users.noreply.github.com>
+Installed-Size: 977
+Depends: gnome-shell (>= 50), libadwaita-1-0 (>= 1.7~alpha), libc6 (>= 2.35), libglib2.0-0t64 (>= 2.80.0), libgraphene-1.0-0 (>= 1.5.4), libgtk-4-1 (>= 4.19.3), libpango-1.0-0 (>= 1.14.0)
+Filename: pool/main/n/notes-ubuntu/notes-ubuntu_0.1.0-1_amd64.deb
+Size: 370344
+MD5sum: a4b6baafe0bac06e26b6966be18a5dfe
+SHA1: 961dae0bceb1a9a39a1924f6999e657cf2657c6b
+SHA256: d9186f1a07b5c1907a1d3db48ce1012074d7e97e14e7b9c1b18ae5be0d72b38a
+SHA512: 7fc03a0ddeca2dd54d6867a3133ebc1d90c5ce7e07e857357c2bf9c3da34647c9062df2e72ab2b16770bbe417f4a1e96f2062a41a877c526337b7113db1cb364
+Homepage: https://github.com/ronaldosnb/notes_ubuntu
+Description: Checklist de atividades na barra superior do Ubuntu
+ Checklist de atividades que fica na barra superior do Ubuntu (GNOME). Um clique
+ no ícone da barra (ou o atalho Super+Alt+N) abre e fecha a lista de tarefas.
+ Inclui a extensão do GNOME Shell que mostra o ícone, o lançador e o início
+ automático ao entrar na sessão.
+ .
+ A task checklist for the Ubuntu (GNOME) top bar: click the panel icon or press
+ Super+Alt+N to show or hide your to-do list.
+

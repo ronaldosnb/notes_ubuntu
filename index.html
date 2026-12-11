@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Notes Ubuntu — repositório APT</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+pre { background: #f4f4f4; padding: .75rem 1rem; overflow-x: auto; border-radius: 6px; }
+code { font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<h1>Notes Ubuntu — repositório APT</h1>
+<p>Checklist de atividades na barra superior do Ubuntu 26.04 (GNOME).
+Código-fonte: <a href="https://github.com/ronaldosnb/notes_ubuntu">github.com/ronaldosnb/notes_ubuntu</a>.
+Versão mais recente: <code>0.1.0-1</code>.</p>
+
+<h2>Instalação</h2>
+<p>Baixe o <code>.deb</code> da <a href="https://github.com/ronaldosnb/notes_ubuntu/releases/latest">última versão</a>
+e instale-o. O pacote já configura este repositório, e as atualizações chegam pelo <code>sudo apt update &amp;&amp; sudo apt upgrade</code>:</p>
+<pre><code>sudo apt install ./notes-ubuntu_*_amd64.deb</code></pre>
+
+<p>Ou configure o repositório manualmente e instale pelo apt:</p>
+<pre><code>sudo install -d -m 0755 /etc/apt/keyrings
+sudo wget -qO /etc/apt/keyrings/notes-ubuntu-archive-keyring.gpg https://ronaldosnb.github.io/notes_ubuntu/notes-ubuntu-archive-keyring.gpg
+sudo tee /etc/apt/sources.list.d/notes-ubuntu.sources &gt;/dev/null &lt;&lt;'SOURCES'
+Types: deb
+URIs: https://ronaldosnb.github.io/notes_ubuntu/
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/notes-ubuntu-archive-keyring.gpg
+SOURCES
+sudo apt update
+sudo apt install notes-ubuntu</code></pre>
+
+<p>Depois de instalar, saia da sessão e entre de novo para o ícone aparecer na barra superior.</p>
+
+<h2>Remoção</h2>
+<pre><code>notes-ubuntu --cleanup   # opcional: remove o atalho e a ativação da extensão do seu usuário
+sudo apt remove notes-ubuntu   # mantém a fonte APT; use "apt purge" para apagá-la também</code></pre>
+
+<h2>Chave de assinatura</h2>
+<p>Impressão digital: <code>3D896F61CD1DB59AF8A8BEB90825112D0D94E92E</code><br>
+<a href="notes-ubuntu-archive-keyring.asc">notes-ubuntu-archive-keyring.asc</a> · <a href="notes-ubuntu-archive-keyring.gpg">notes-ubuntu-archive-keyring.gpg</a></p>
+</body>
+</html>

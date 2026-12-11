@@ -1,0 +1,20 @@
+Architectures: amd64
+Codename: stable
+Components: main
+Date: Fri, 11 Dec 2026 18:51:25 +0000
+Description: Repositório APT do Notes Ubuntu
+Label: Notes Ubuntu
+Origin: Notes Ubuntu
+Suite: stable
+MD5Sum:
+ c3ed9544115e5eb0c2d43bac30d71797             1262 main/binary-amd64/Packages
+ d6e7690e92a92e840547c3dd6c670304              790 main/binary-amd64/Packages.gz
+SHA1:
+ ef142b3f4ece8ee990808116989f3d7dc3ef4a95             1262 main/binary-amd64/Packages
+ 96b0e16a3062d245051e17e74692734a4badfbcf              790 main/binary-amd64/Packages.gz
+SHA256:
+ 420346aa92c941df04f1cf2f5637d761fef39ec2e5d8e2e426120974f0b143ce             1262 main/binary-amd64/Packages
+ f16945a9d997499b66f3c3463d29b52d014d9713642583aac90e03f2044d4548              790 main/binary-amd64/Packages.gz
+SHA512:
+ 4ac5050126d7f124a9cd783cad6ad3dff92003e5f04d9b51388e907e43e731fe44a57819152dc91da17301a67937544c5a76b5b449f57a574e6bd93fe9c299e3             1262 main/binary-amd64/Packages
+ 29a753397884b0c41cc84a426c015da48a7ce8af333a0fbaadda4d5d336c096c5b10e9311b587ac668f0e8ce4865a4e2d4408081dd7bfa27352f49f1d135a6b5              790 main/binary-amd64/Packages.gz
