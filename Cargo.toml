@@ -1,0 +1,19 @@
+[package]
+name = "notes-ubuntu"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Checklist de atividades na barra superior do Ubuntu"
+license = "MIT"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_20"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_8"] }
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+async-channel = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+strip = true
