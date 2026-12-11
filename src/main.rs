@@ -9,10 +9,18 @@
 //! - `notes-ubuntu --toggle`     alterna a janela (usado pelo atalho global)
 //! - `notes-ubuntu --background` inicia sem mostrar a janela (início automático)
 //! - `notes-ubuntu --quit`       encerra a instância em execução
+//! - `notes-ubuntu --setup`      ativa a extensão e registra o atalho (sem GUI)
+//! - `notes-ubuntu --cleanup`    desfaz o `--setup` (sem GUI; mantém os dados)
+//!
+//! Na primeira execução da instância primária, a configuração do GNOME é
+//! feita automaticamente (ver [`setup`]).
 //!
 //! Variáveis de ambiente usadas em testes (caminho completo de um arquivo JSON):
 //! - `NOTES_UBUNTU_DATA`   substitui o arquivo de dados padrão;
-//! - `NOTES_UBUNTU_CONFIG` substitui o arquivo com o tamanho da janela.
+//! - `NOTES_UBUNTU_CONFIG` substitui o arquivo com o tamanho da janela;
+//! - `NOTES_UBUNTU_SETUP`  substitui o marcador da configuração inicial.
+//!
+//! `NOTES_UBUNTU_SHORTCUT` escolhe o atalho registrado (padrão `<Super><Alt>n`).
 
 mod desc_editor;
 mod detail;
@@ -20,6 +28,7 @@ mod expand;
 mod focus_guard;
 mod images;
 mod model;
+mod setup;
 mod storage;
 mod window;
 
@@ -46,7 +55,12 @@ Uso: notes-ubuntu [OPÇÃO]
   --toggle       mostra/oculta a janela
   --background   inicia sem mostrar a janela
   --quit         encerra o app
+  --setup        ativa a extensão do GNOME Shell e registra o atalho
+                 Super+Alt+N (ou NOTES_UBUNTU_SHORTCUT) para este usuário
+  --cleanup      remove o atalho e desativa a extensão (mantém as tarefas)
   --help         mostra esta ajuda
+
+Na primeira vez que o app é aberto, o --setup é feito automaticamente.
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -54,6 +68,8 @@ enum Command {
     Toggle,
     Background,
     Quit,
+    Setup,
+    Cleanup,
     Help,
 }
 
@@ -65,6 +81,8 @@ fn parse_args<S: AsRef<OsStr>>(args: &[S]) -> Result<Command, String> {
             Some("--toggle") => Ok(Command::Toggle),
             Some("--background") => Ok(Command::Background),
             Some("--quit") => Ok(Command::Quit),
+            Some("--setup") => Ok(Command::Setup),
+            Some("--cleanup") => Ok(Command::Cleanup),
             Some("--help" | "-h") => Ok(Command::Help),
             _ => Err(format!(
                 "notes-ubuntu: opção desconhecida: {}",
@@ -132,6 +150,9 @@ fn startup(app: &adw::Application) -> AppCtx {
     let size_path = path_from_env(CONFIG_ENV, storage::window_size_path);
     let window = NotesWindow::new(app, state, Box::new(persist), size_path, images_dir);
 
+    // Ativa a extensão e registra o atalho só na primeira execução.
+    setup::first_run(app);
+
     AppCtx {
         window,
         // Mantém a instância primária viva com a janela oculta.
@@ -172,6 +193,17 @@ fn main() -> glib::ExitCode {
         Ok(Command::Help) => {
             print!("{USAGE}");
             return glib::ExitCode::SUCCESS;
+        }
+        // Configuração do GNOME: não precisa da interface nem do D-Bus do app.
+        Ok(Command::Setup) => return setup::cli_setup(),
+        Ok(Command::Cleanup) => {
+            let data = path_from_env(DATA_ENV, storage::data_path);
+            let kept = [
+                ("tarefas", data.clone()),
+                ("imagens", images::images_dir(&data)),
+                ("tamanho da janela", path_from_env(CONFIG_ENV, storage::window_size_path)),
+            ];
+            return setup::cli_cleanup(&kept);
         }
         // Nada para encerrar: não inicia uma instância só para fechá-la.
         Ok(Command::Quit) if !primary_running() => return glib::ExitCode::SUCCESS,
@@ -214,6 +246,8 @@ fn main() -> glib::ExitCode {
                 Command::Background => {}
                 Command::Quit => app.quit(),
                 Command::Help => cmdline.print_literal(USAGE),
+                // Tratados em `main` sem repassar à instância primária.
+                Command::Setup | Command::Cleanup => {}
             }
             glib::ExitCode::SUCCESS
         }
@@ -254,6 +288,8 @@ mod tests {
         assert_eq!(parse_args(&["--toggle"]), Ok(Command::Toggle));
         assert_eq!(parse_args(&["--background"]), Ok(Command::Background));
         assert_eq!(parse_args(&["--quit"]), Ok(Command::Quit));
+        assert_eq!(parse_args(&["--setup"]), Ok(Command::Setup));
+        assert_eq!(parse_args(&["--cleanup"]), Ok(Command::Cleanup));
         assert_eq!(parse_args(&["--help"]), Ok(Command::Help));
         assert_eq!(parse_args(&["-h"]), Ok(Command::Help));
     }

@@ -62,7 +62,7 @@ pub fn save(path: &Path, list: &TaskList) -> io::Result<()> {
 
 /// Grava `bytes` em `path` de forma atômica (temporário + `fsync` + `rename`),
 /// criando os diretórios.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }
