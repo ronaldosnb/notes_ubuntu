@@ -2,8 +2,12 @@
 //!
 //! A janela é criada uma única vez e apenas mostrada/ocultada. Ela se oculta
 //! com Esc, ao perder o foco (clique fora — mas não ao ser redimensionada ou
-//! movida, ver [`crate::focus_guard`]) e pelo fechar do sistema. O botão "X"
-//! do cabeçalho encerra o app inteiro.
+//! movida, nem com o diálogo de detalhes aberto, ver [`crate::focus_guard`]) e
+//! pelo fechar do sistema. O botão "X" do cabeçalho encerra o app inteiro.
+//!
+//! Cada linha mostra só a caixa de marcar, a bolinha de prioridade e o título;
+//! um clique na linha (ou Enter, ou o botão "Abrir detalhes") abre o
+//! [`DetailDialog`], por onde todo o resto é editado.
 //!
 //! O estado (`TaskList`) é compartilhado com o `main.rs`; cada alteração passa
 //! por [`Inner::apply`], que chama o callback de persistência (salvar) e
@@ -19,9 +23,10 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gtk::{gdk, glib, pango};
 
+use crate::detail::{self, Action, DetailDialog};
 use crate::expand::{ExpandCtx, HOVER_DELAY, RowExpand};
 use crate::focus_guard::FocusGuard;
-use crate::model::{TaskId, TaskList};
+use crate::model::{Task, TaskId, TaskList};
 use crate::storage::{self, MIN_WINDOW_SIZE, WindowSize};
 
 /// Callback chamado depois de cada alteração no modelo. `Err(msg)` vira um toast.
@@ -34,6 +39,8 @@ const CHECK_DELAY: Duration = Duration::from_millis(250);
 const TOGGLE_GRACE: Duration = Duration::from_millis(400);
 /// Depois de um arrastar, ignora a perda de foco por mais este tempo.
 const DRAG_SETTLE: Duration = Duration::from_millis(300);
+/// Um clique que andou mais que isto (px) não abre os detalhes.
+const CLICK_SLOP: f64 = 6.0;
 
 const CSS: &str = include_str!("style.css");
 /// Domínio das mensagens de depuração (`G_MESSAGES_DEBUG=notes-ubuntu`).
@@ -46,15 +53,17 @@ pub struct NotesWindow {
 }
 
 impl NotesWindow {
-    /// `size_path`: arquivo JSON com o tamanho da janela.
+    /// `size_path`: arquivo JSON com o tamanho da janela. `images_dir`: pasta
+    /// das imagens das descrições.
     pub fn new(
         app: &adw::Application,
         state: Rc<RefCell<TaskList>>,
         persist: Persist,
         size_path: PathBuf,
+        images_dir: PathBuf,
     ) -> Self {
         load_css();
-        let inner = Rc::new(Inner::build(app, state, persist, size_path));
+        let inner = Rc::new(Inner::build(app, state, persist, size_path, images_dir));
         inner.connect_signals();
         inner.rebuild(Focus::Keep);
         Self { inner }
@@ -80,9 +89,10 @@ impl NotesWindow {
         self.inner.show();
     }
 
-    /// Chamado ao encerrar o app: salva uma edição em linha aberta e o tamanho.
+    /// Chamado ao encerrar o app: salva o que o diálogo de detalhes tiver
+    /// pendente e o tamanho.
     pub fn shutdown(&self) {
-        self.inner.finish_edit(true, Focus::Keep);
+        self.inner.close_detail();
         self.inner.save_size();
     }
 }
@@ -163,11 +173,6 @@ struct RowSlot {
     index: i32,
 }
 
-struct EditSession {
-    id: TaskId,
-    entry: gtk::Entry,
-}
-
 struct Inner {
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
@@ -190,7 +195,11 @@ struct Inner {
     persist: Persist,
 
     rows: RefCell<HashMap<TaskId, RowParts>>,
-    edit: RefCell<Option<EditSession>>,
+    /// Diálogo de detalhes aberto, se houver.
+    detail: RefCell<Option<DetailDialog>>,
+    /// O editor da descrição abriu um diálogo externo (seletor de arquivos).
+    external_dialog: Cell<bool>,
+    images_dir: PathBuf,
     /// Pendentes marcadas que ainda esperam o `CHECK_DELAY`.
     checking: RefCell<HashSet<TaskId>>,
     /// Toast com "Desfazer" atual (dispensado quando surge outro).
@@ -232,6 +241,7 @@ impl Inner {
         state: Rc<RefCell<TaskList>>,
         persist: Persist,
         size_path: PathBuf,
+        images_dir: PathBuf,
     ) -> Self {
         // Cabeçalho compacto e arrastável, com o "X" que encerra o app.
         let title = gtk::Label::builder()
@@ -396,7 +406,9 @@ impl Inner {
             state,
             persist,
             rows: RefCell::default(),
-            edit: RefCell::default(),
+            detail: RefCell::default(),
+            external_dialog: Cell::new(false),
+            images_dir,
             checking: RefCell::default(),
             undo_toast: RefCell::default(),
             done_expanded: Cell::new(true),
@@ -427,7 +439,8 @@ impl Inner {
             }
         ));
 
-        // Esc fecha (fase bubble: a edição em linha intercepta antes).
+        // Esc oculta (fase bubble: o diálogo de detalhes, quando aberto, trata
+        // o Esc antes e se fecha; um Esc seguinte chega aqui).
         let keys = gtk::EventControllerKey::new();
         keys.connect_key_pressed(glib::clone!(
             #[strong]
@@ -435,7 +448,11 @@ impl Inner {
             move |_, key, _, state| {
                 if key == gdk::Key::Escape && !has_modifiers(state) {
                     if let Some(inner) = weak.upgrade() {
-                        inner.hide();
+                        if inner.detail.borrow().is_some() {
+                            inner.close_detail();
+                        } else {
+                            inner.hide();
+                        }
                     }
                     return glib::Propagation::Stop;
                 }
@@ -522,8 +539,9 @@ impl Inner {
                     return;
                 }
                 if !inner.focus_guard.borrow_mut().focus_lost(Instant::now()) {
-                    // Nosso próprio redimensionar/mover: continua aberta.
-                    glib::g_debug!(LOG_DOMAIN, "perda de foco ignorada (grab da janela)");
+                    // Nosso próprio redimensionar/mover, ou o diálogo de
+                    // detalhes aberto: continua aberta.
+                    glib::g_debug!(LOG_DOMAIN, "perda de foco ignorada");
                     return;
                 }
                 inner.auto_hidden_at.set(Some(Instant::now()));
@@ -537,7 +555,7 @@ impl Inner {
             weak,
             move |_| {
                 let Some(inner) = weak.upgrade() else { return };
-                // Ocultar salva a edição em linha aberta e o tamanho.
+                // Ocultar salva os detalhes pendentes e o tamanho.
                 inner.hide();
                 if let Some(app) = inner.window.application() {
                     app.quit();
@@ -600,7 +618,7 @@ impl Inner {
     }
 
     fn hide(self: &Rc<Self>) {
-        self.finish_edit(true, Focus::Keep);
+        self.close_detail();
         self.clear_drop_indicators();
         self.forget_pointer();
         self.was_active.set(false);
@@ -692,16 +710,12 @@ impl Inner {
 
     // ----- modelo ------------------------------------------------------------
 
-    /// Aplica uma alteração ao modelo (salvando antes uma edição em linha em
-    /// andamento), persiste se algo mudou e reconstrói as listas.
+    /// Aplica uma alteração ao modelo, persiste se algo mudou e reconstrói as
+    /// listas (e atualiza o diálogo de detalhes aberto).
     fn apply<R>(self: &Rc<Self>, focus: Focus, f: impl FnOnce(&mut TaskList) -> R) -> R {
-        let open_edit = self.edit.borrow_mut().take();
         let (result, changed) = {
             let mut list = self.state.borrow_mut();
             let before = list.clone();
-            if let Some(session) = open_edit {
-                list.edit(session.id, &session.entry.text());
-            }
             let result = f(&mut list);
             let changed = *list != before;
             (result, changed)
@@ -722,7 +736,12 @@ impl Inner {
                 .use_markup(false)
                 .timeout(6)
                 .build();
-            self.toasts.add_toast(toast);
+            // Com o diálogo aberto, o toast da janela ficaria atrás dele.
+            let detail = self.detail.borrow().clone();
+            match detail {
+                Some(detail) => detail.add_toast(toast),
+                None => self.toasts.add_toast(toast),
+            }
         }
     }
 
@@ -748,9 +767,6 @@ impl Inner {
     // ----- construção das listas ---------------------------------------------
 
     fn rebuild(self: &Rc<Self>, focus: Focus) {
-        // Uma edição ainda aberta aqui é descartada (quem altera o modelo usa
-        // `apply`, que já a salvou).
-        self.edit.borrow_mut().take();
         let (pending, done) = {
             let list = self.state.borrow();
             (list.pending().to_vec(), list.done().to_vec())
@@ -760,7 +776,7 @@ impl Inner {
             .retain(|id| pending.iter().any(|t| t.id == *id));
 
         // Linha expandida pelo ponteiro: se a mesma atividade continuar no
-        // mesmo lugar (ex.: fim de uma edição em linha), segue expandida.
+        // mesmo lugar (ex.: alteração feita no diálogo de detalhes), segue expandida.
         let hovered = self.hovered_slot();
 
         self.rows.borrow_mut().clear();
@@ -769,12 +785,12 @@ impl Inner {
 
         for task in &pending {
             let checked = self.checking.borrow().contains(&task.id);
-            let parts = self.build_row(task.id, &task.text, false, checked);
+            let parts = self.build_row(task, false, checked);
             self.pending_list.append(&parts.row);
             self.rows.borrow_mut().insert(task.id, parts);
         }
         for task in &done {
-            let parts = self.build_row(task.id, &task.text, true, true);
+            let parts = self.build_row(task, true, true);
             self.done_list.append(&parts.row);
             self.rows.borrow_mut().insert(task.id, parts);
         }
@@ -795,6 +811,7 @@ impl Inner {
             .set_label(&format!("Concluídas ({})", done.len()));
         self.update_done_expander();
         self.restore_focus(focus);
+        self.sync_detail();
     }
 
     fn update_done_expander(&self) {
@@ -827,8 +844,12 @@ impl Inner {
         }
     }
 
-    fn build_row(self: &Rc<Self>, id: TaskId, text: &str, done: bool, checked: bool) -> RowParts {
+    fn build_row(self: &Rc<Self>, task: &Task, done: bool, checked: bool) -> RowParts {
+        let id = task.id;
+        let text = task.text.as_str();
         let weak = Rc::downgrade(self);
+        // Não "activatable": o clique é tratado por `setup_open_on_click`, não
+        // pela ativação da `ListBox` (o realce ao passar o mouse vem do CSS).
         let row = gtk::ListBoxRow::builder()
             .activatable(false)
             .selectable(false)
@@ -844,7 +865,7 @@ impl Inner {
             .margin_bottom(4)
             .valign(gtk::Align::Center)
             .build();
-        let mut controls: Vec<gtk::Widget> = Vec::with_capacity(4);
+        let mut controls: Vec<gtk::Widget> = Vec::with_capacity(5);
 
         if !done {
             let handle = gtk::Image::builder()
@@ -870,6 +891,15 @@ impl Inner {
         hbox.append(&check);
         controls.push(check.clone().upcast());
 
+        let dot = detail::priority_dot(task.priority);
+        dot.set_valign(gtk::Align::Start);
+        dot.set_tooltip_text(Some(&format!("Prioridade {}", task.priority.label().to_lowercase())));
+        if done {
+            dot.add_css_class("done");
+        }
+        hbox.append(&dot);
+        controls.push(dot.upcast());
+
         let label = gtk::Label::builder()
             .label(text)
             .wrap_mode(pango::WrapMode::WordChar)
@@ -882,20 +912,6 @@ impl Inner {
             label.add_css_class("dim-label");
         }
         set_label_expanded(&label, false);
-        let double_click = gtk::GestureClick::new();
-        double_click.connect_pressed(glib::clone!(
-            #[strong]
-            weak,
-            move |gesture, n_press, _, _| {
-                if n_press == 2 {
-                    gesture.set_state(gtk::EventSequenceState::Claimed);
-                    if let Some(inner) = weak.upgrade() {
-                        inner.start_edit(id);
-                    }
-                }
-            }
-        ));
-        label.add_controller(double_click);
         let text_slot = gtk::Box::builder()
             .hexpand(true)
             .valign(gtk::Align::Start)
@@ -903,18 +919,18 @@ impl Inner {
         text_slot.append(&label);
         hbox.append(&text_slot);
 
-        let edit_button = icon_button("document-edit-symbolic", "Editar");
-        edit_button.connect_clicked(glib::clone!(
+        let open_button = icon_button("go-next-symbolic", "Abrir detalhes");
+        open_button.connect_clicked(glib::clone!(
             #[strong]
             weak,
             move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.start_edit(id);
+                    inner.open_detail(id);
                 }
             }
         ));
-        hbox.append(&edit_button);
-        controls.push(edit_button.upcast());
+        hbox.append(&open_button);
+        controls.push(open_button.upcast());
 
         let delete_button = icon_button("user-trash-symbolic", "Excluir");
         delete_button.connect_clicked(glib::clone!(
@@ -937,6 +953,7 @@ impl Inner {
             timer: Cell::default(),
         });
         self.setup_expand(&row, &hover);
+        self.setup_open_on_click(&row, id);
 
         if done {
             check.connect_toggled(glib::clone!(
@@ -979,6 +996,76 @@ impl Inner {
             controls,
             hover,
         }
+    }
+
+    /// Clique simples na linha (fora da caixa de marcar, da alça e dos botões)
+    /// ou Enter com a linha focada abre os detalhes. Um arrastar não abre: o
+    /// `DragSource` toma a sequência (cancelando o clique) e o ponteiro não
+    /// pode ter andado mais que `CLICK_SLOP`.
+    fn setup_open_on_click(self: &Rc<Self>, row: &gtk::ListBoxRow, id: TaskId) {
+        let weak = Rc::downgrade(self);
+        let press: Rc<Cell<Option<(f64, f64)>>> = Rc::default();
+
+        let click = gtk::GestureClick::builder()
+            .button(gdk::BUTTON_PRIMARY)
+            .build();
+        click.connect_pressed(glib::clone!(
+            #[strong]
+            press,
+            move |_, n_press, x, y| press.set((n_press == 1).then_some((x, y)))
+        ));
+        click.connect_cancel(glib::clone!(
+            #[strong]
+            press,
+            move |_, _| press.set(None)
+        ));
+        click.connect_released(glib::clone!(
+            #[strong]
+            weak,
+            move |gesture, _, x, y| {
+                let Some((px, py)) = press.take() else { return };
+                if (x - px).hypot(y - py) > CLICK_SLOP {
+                    return;
+                }
+                let Some(inner) = weak.upgrade() else { return };
+                if inner.drag_id.get().is_some() {
+                    return;
+                }
+                if gesture.widget().is_some_and(|w| is_on_control(&w, x, y)) {
+                    return;
+                }
+                // Depois de a `ListBox` terminar o clique (ela foca a linha).
+                let weak = weak.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.open_detail(id);
+                    }
+                });
+            }
+        ));
+        row.add_controller(click);
+
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(glib::clone!(
+            #[strong]
+            weak,
+            #[weak]
+            row,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, state| {
+                let enter = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter);
+                // Só com a própria linha focada (não um botão dentro dela).
+                if !enter || has_modifiers(state) || !row.has_focus() {
+                    return glib::Propagation::Proceed;
+                }
+                if let Some(inner) = weak.upgrade() {
+                    inner.open_detail(id);
+                }
+                glib::Propagation::Stop
+            }
+        ));
+        row.add_controller(keys);
     }
 
     // ----- texto recolhido / expandido ---------------------------------------
@@ -1189,116 +1276,143 @@ impl Inner {
         }
     }
 
-    // ----- edição em linha ---------------------------------------------------
+    // ----- diálogo de detalhes -----------------------------------------------
 
-    fn start_edit(self: &Rc<Self>, id: TaskId) {
-        let current = self.edit.borrow().as_ref().map(|s| s.id);
+    fn open_detail(self: &Rc<Self>, id: TaskId) {
+        if !self.window.is_visible() {
+            return;
+        }
+        let current = self.detail.borrow().as_ref().map(DetailDialog::id);
         match current {
             Some(cur) if cur == id => return,
-            Some(_) => self.finish_edit(true, Focus::Keep),
+            Some(_) => self.close_detail(),
             None => {}
         }
-        let Some(text) = self.state.borrow().get(id).map(|t| t.text.clone()) else {
-            return;
+        let (task, categories) = {
+            let list = self.state.borrow();
+            let Some(task) = list.get(id).cloned() else { return };
+            (task, list.categories().to_vec())
         };
-        let rows = self.rows.borrow();
-        let Some(parts) = rows.get(&id) else { return };
-
-        let entry = gtk::Entry::builder()
-            .text(text.as_str())
-            .hexpand(true)
-            .input_hints(gtk::InputHints::NO_EMOJI)
-            .build();
-        entry.update_property(&[gtk::accessible::Property::Label("Editar atividade")]);
         let weak = Rc::downgrade(self);
-
-        entry.connect_activate(glib::clone!(
-            #[strong]
-            weak,
-            move |entry| {
+        let dialog = DetailDialog::new(&task, &categories, self.images_dir.clone(), {
+            let weak = weak.clone();
+            move |action| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.finish_edit_of(entry, true, Focus::Row(id));
+                    inner.detail_action(id, action);
+                }
+            }
+        });
+        dialog.connect_external_dialog(glib::clone!(
+            #[strong]
+            weak,
+            move |open| {
+                if let Some(inner) = weak.upgrade() {
+                    glib::g_debug!(LOG_DOMAIN, "diálogo externo: {open}");
+                    inner.external_dialog.set(open);
+                    inner.update_keep_open();
                 }
             }
         ));
-
-        // Esc só cancela a edição (fase capture: antes do Esc da janela).
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        keys.connect_key_pressed(glib::clone!(
+        dialog.connect_closed(glib::clone!(
             #[strong]
             weak,
-            #[weak]
-            entry,
-            #[upgrade_or]
-            glib::Propagation::Proceed,
-            move |_, key, _, state| {
-                if key == gdk::Key::Escape && !has_modifiers(state) {
-                    if let Some(inner) = weak.upgrade() {
-                        inner.finish_edit_of(&entry, false, Focus::Row(id));
-                    }
-                    return glib::Propagation::Stop;
+            move |closed| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.detail_closed(closed);
                 }
-                glib::Propagation::Proceed
             }
         ));
-        entry.add_controller(keys);
-
-        // Perder o foco salva (adiado: o foco pode sair porque a linha está
-        // sendo destruída no meio de uma reconstrução).
-        let focus = gtk::EventControllerFocus::new();
-        focus.connect_leave(glib::clone!(
-            #[strong]
-            weak,
-            #[weak]
-            entry,
-            move |_| {
-                let weak = weak.clone();
-                glib::idle_add_local_once(move || {
-                    if let Some(inner) = weak.upgrade() {
-                        inner.finish_edit_of(&entry, true, Focus::Keep);
-                    }
-                });
-            }
-        ));
-        entry.add_controller(focus);
-
-        parts.text_slot.remove(&parts.label);
-        parts.text_slot.append(&entry);
-        // A entrada tem a altura dos botões: centralizada, sem o recuo do texto.
-        parts.text_slot.set_margin_top(0);
-        parts.text_slot.set_valign(gtk::Align::Center);
-        drop(rows);
-        self.edit.replace(Some(EditSession {
-            id,
-            entry: entry.clone(),
-        }));
-        entry.grab_focus();
-        entry.select_region(0, -1);
+        glib::g_debug!(LOG_DOMAIN, "detalhes de {id}: abrindo");
+        self.detail.replace(Some(dialog.clone()));
+        self.update_keep_open();
+        self.forget_pointer();
+        dialog.present(&self.window);
     }
 
-    /// Termina a edição somente se `entry` ainda for a da sessão atual.
-    fn finish_edit_of(self: &Rc<Self>, entry: &gtk::Entry, save: bool, focus: Focus) {
-        let is_current = self
-            .edit
-            .borrow()
-            .as_ref()
-            .is_some_and(|s| &s.entry == entry);
+    /// Fecha o diálogo de detalhes aberto, salvando antes o que estiver pendente.
+    fn close_detail(self: &Rc<Self>) {
+        let Some(dialog) = self.detail.borrow_mut().take() else {
+            return;
+        };
+        glib::g_debug!(LOG_DOMAIN, "detalhes de {}: fechando", dialog.id());
+        self.external_dialog.set(false);
+        self.update_keep_open();
+        // Já fora de `self.detail`: as ações do `flush` não voltam a ele.
+        dialog.close();
+    }
+
+    /// O diálogo se fechou (Esc, botão de fechar, arrastar a folha para baixo
+    /// ou [`Self::close_detail`]).
+    fn detail_closed(self: &Rc<Self>, closed: &DetailDialog) {
+        let is_current = self.detail.borrow().as_ref().is_some_and(|d| d.ptr_eq(closed));
         if is_current {
-            self.finish_edit(save, focus);
+            self.detail.borrow_mut().take();
+            self.external_dialog.set(false);
+            self.update_keep_open();
+            closed.flush();
+        }
+        // O foco volta para a linha da atividade (se ainda existe e nenhum
+        // outro diálogo abriu nesse meio tempo).
+        if self.detail.borrow().is_none() && self.window.is_visible() {
+            self.restore_focus(Focus::Row(closed.id()));
         }
     }
 
-    /// Salva (se `save` e o texto não for vazio) ou cancela a edição aberta.
-    fn finish_edit(self: &Rc<Self>, save: bool, focus: Focus) {
-        let Some(session) = self.edit.borrow_mut().take() else {
+    fn update_keep_open(&self) {
+        let keep = self.detail.borrow().is_some() || self.external_dialog.get();
+        self.focus_guard.borrow_mut().set_keep_open(keep);
+    }
+
+    /// Depois de reconstruir as listas: atualiza o diálogo aberto, ou o fecha
+    /// se a atividade sumiu (ex.: "Desfazer", "Limpar").
+    fn sync_detail(self: &Rc<Self>) {
+        let Some(dialog) = self.detail.borrow().clone() else {
             return;
         };
-        let text = session.entry.text();
-        if save && !text.trim().is_empty() {
-            self.apply(focus, |list| list.edit(session.id, &text));
-        } else {
-            self.rebuild(focus);
+        let found = {
+            let list = self.state.borrow();
+            list.get(dialog.id())
+                .cloned()
+                .map(|task| (task, list.categories().to_vec()))
+        };
+        match found {
+            Some((task, categories)) => dialog.sync(&task, &categories),
+            None => {
+                glib::g_debug!(LOG_DOMAIN, "detalhes de {}: atividade sumiu", dialog.id());
+                self.detail.borrow_mut().take();
+                self.external_dialog.set(false);
+                self.update_keep_open();
+                dialog.discard();
+            }
+        }
+    }
+
+    fn detail_action(self: &Rc<Self>, id: TaskId, action: Action) {
+        glib::g_debug!(LOG_DOMAIN, "detalhes de {id}: {action:?}");
+        match action {
+            Action::SetDone(done) => {
+                self.checking.borrow_mut().remove(&id);
+                self.apply(Focus::Keep, |list| list.set_done(id, done));
+            }
+            Action::SetTitle(text) => {
+                self.apply(Focus::Keep, |list| list.edit(id, &text));
+            }
+            Action::SetPriority(priority) => {
+                self.apply(Focus::Keep, |list| list.set_priority(id, priority));
+            }
+            Action::SetDue(due) => {
+                self.apply(Focus::Keep, |list| list.set_due(id, due.as_deref()));
+            }
+            Action::SetCategory(category) => {
+                self.apply(Focus::Keep, |list| list.set_category(id, category.as_deref()));
+            }
+            Action::SetDescription(description) => {
+                self.apply(Focus::Keep, |list| list.set_description(id, &description));
+            }
+            Action::Delete => {
+                self.close_detail();
+                self.delete(id);
+            }
         }
     }
 
@@ -1316,10 +1430,6 @@ impl Inner {
             weak,
             move |_, x, y| {
                 let inner = weak.upgrade()?;
-                // Arrastar dentro da entrada de edição seleciona texto.
-                if inner.edit.borrow().as_ref().is_some_and(|s| s.id == id) {
-                    return None;
-                }
                 inner.drag_hot.set((x, y));
                 Some(gdk::ContentProvider::for_value(&id.to_value()))
             }
@@ -1443,9 +1553,6 @@ impl Inner {
                 let Some(inner) = weak.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
-                if inner.edit.borrow().is_some() {
-                    return glib::Propagation::Proceed;
-                }
                 inner.move_by(id, delta);
                 glib::Propagation::Stop
             }
@@ -1526,6 +1633,22 @@ fn align_to_first_line(parts: &RowParts) {
         control.set_margin_top((band - height(control)) / 2);
     }
     parts.text_slot.set_margin_top((band - line) / 2);
+}
+
+/// `true` se o ponto (coordenadas de `row`) cai na caixa de marcar, num botão
+/// ou na alça de arrastar da linha.
+fn is_on_control(row: &gtk::Widget, x: f64, y: f64) -> bool {
+    let mut widget = row.pick(x, y, gtk::PickFlags::DEFAULT);
+    while let Some(w) = widget {
+        if &w == row {
+            return false;
+        }
+        if w.is::<gtk::Button>() || w.is::<gtk::CheckButton>() || w.has_css_class("drag-handle") {
+            return true;
+        }
+        widget = w.parent();
+    }
+    false
 }
 
 /// Cartão mostrado sob o ponteiro enquanto uma linha é arrastada.

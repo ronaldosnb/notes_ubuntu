@@ -12,6 +12,11 @@
 //! quando a janela volta a ficar ativa (fim do grab: o mutter devolve o foco),
 //! para que o próximo clique fora volte a ocultá-la.
 //!
+//! Além disso, enquanto o dono pede ([`FocusGuard::set_keep_open`]: diálogo de
+//! detalhes aberto, seletor de arquivos aberto), nenhuma perda de foco oculta
+//! a janela: o usuário pode estar arrastando imagens do gerenciador de
+//! arquivos ou abrindo um visualizador.
+//!
 //! Lógica pura (sem GTK), para poder ser testada.
 
 use std::time::{Duration, Instant};
@@ -30,6 +35,9 @@ pub struct FocusGuard {
     last_resize: Option<Instant>,
     /// Uma perda de foco foi ignorada; aguardando o foco voltar.
     suspended: bool,
+    /// Pedido do dono: nenhuma perda de foco oculta a janela. Não é zerado
+    /// por [`reset`](Self::reset) (não é histórico de eventos).
+    keep_open: bool,
 }
 
 impl FocusGuard {
@@ -54,9 +62,17 @@ impl FocusGuard {
         self.last_resize = Some(now);
     }
 
+    /// Enquanto `true`, [`focus_lost`](Self::focus_lost) nunca pede para ocultar.
+    pub fn set_keep_open(&mut self, keep_open: bool) {
+        self.keep_open = keep_open;
+    }
+
     /// A janela visível deixou de ser ativa. `true` = ocultar (clique fora);
     /// `false` = foi o nosso próprio redimensionar/mover.
     pub fn focus_lost(&mut self, now: Instant) -> bool {
+        if self.keep_open {
+            return false;
+        }
         let recent =
             |t: Option<Instant>| t.is_some_and(|t| now.saturating_duration_since(t) < GRAB_GRACE);
         if self.pointer_down || recent(self.last_pointer) || recent(self.last_resize) {
@@ -79,7 +95,10 @@ impl FocusGuard {
 
     /// Janela ocultada/mostrada: nada do que veio antes importa mais.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            keep_open: self.keep_open,
+            ..Self::default()
+        };
     }
 
     #[cfg(test)]
@@ -181,6 +200,33 @@ mod tests {
         g.pointer_pressed(t0);
         g.pointer_idle();
         assert!(g.focus_lost(ms(t0, 5_000)));
+    }
+
+    #[test]
+    fn keep_open_blocks_hiding_until_cleared() {
+        let t0 = Instant::now();
+        let mut g = FocusGuard::default();
+        g.set_keep_open(true);
+        assert!(!g.focus_lost(t0));
+        assert!(!g.focus_lost(ms(t0, 10_000)));
+        // Não é um grab: não fica suspenso.
+        assert!(!g.is_suspended());
+        // Sobrevive ao reset (mostrar/ocultar), que só esquece eventos.
+        g.reset();
+        assert!(!g.focus_lost(ms(t0, 20_000)));
+        // Diálogo fechado: a regra antiga volta a valer.
+        g.set_keep_open(false);
+        assert!(g.focus_lost(ms(t0, 30_000)));
+    }
+
+    #[test]
+    fn keep_open_cleared_still_respects_recent_grab() {
+        let t0 = Instant::now();
+        let mut g = FocusGuard::default();
+        g.set_keep_open(true);
+        g.pointer_pressed(t0);
+        g.set_keep_open(false);
+        assert!(!g.focus_lost(ms(t0, 50)));
     }
 
     #[test]

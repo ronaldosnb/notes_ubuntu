@@ -14,6 +14,8 @@
 //! - `NOTES_UBUNTU_DATA`   substitui o arquivo de dados padrão;
 //! - `NOTES_UBUNTU_CONFIG` substitui o arquivo com o tamanho da janela.
 
+mod desc_editor;
+mod detail;
 mod expand;
 mod focus_guard;
 mod images;
@@ -23,7 +25,7 @@ mod window;
 
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -93,14 +95,42 @@ fn ctx_of(shared: &SharedCtx) -> Option<Rc<AppCtx>> {
     shared.borrow().clone()
 }
 
+/// Apaga as imagens que nenhuma atividade usa, mas só se `list` veio mesmo
+/// do arquivo: se ele estava corrompido, `storage::load` o renomeou e devolveu
+/// uma lista vazia — limpar nesse caso apagaria todas as imagens. Devolve
+/// quantas apagou (`None` = não limpou).
+fn collect_unused_images(data_path: &Path, images_dir: &Path, list: &TaskList) -> Option<usize> {
+    if !data_path.exists() || list.is_empty() {
+        return None;
+    }
+    match images::collect_garbage(images_dir, list) {
+        Ok(removed) => Some(removed),
+        Err(e) => {
+            eprintln!(
+                "notes-ubuntu: não foi possível limpar as imagens em {}: {e}",
+                images_dir.display()
+            );
+            None
+        }
+    }
+}
+
 fn startup(app: &adw::Application) -> AppCtx {
     let path = path_from_env(DATA_ENV, storage::data_path);
-    let state = Rc::new(RefCell::new(storage::load(&path)));
+    let list = storage::load(&path);
+    let images_dir = images::images_dir(&path);
+    if let Some(removed @ 1..) = collect_unused_images(&path, &images_dir, &list) {
+        eprintln!(
+            "notes-ubuntu: {removed} imagem(ns) sem uso apagada(s) de {}",
+            images_dir.display()
+        );
+    }
+    let state = Rc::new(RefCell::new(list));
     let persist = move |list: &TaskList| -> Result<(), String> {
         storage::save(&path, list).map_err(|e| e.to_string())
     };
     let size_path = path_from_env(CONFIG_ENV, storage::window_size_path);
-    let window = NotesWindow::new(app, state, Box::new(persist), size_path);
+    let window = NotesWindow::new(app, state, Box::new(persist), size_path, images_dir);
 
     AppCtx {
         window,
@@ -226,6 +256,75 @@ mod tests {
         assert_eq!(parse_args(&["--quit"]), Ok(Command::Quit));
         assert_eq!(parse_args(&["--help"]), Ok(Command::Help));
         assert_eq!(parse_args(&["-h"]), Ok(Command::Help));
+    }
+
+    /// Diretório temporário exclusivo, apagado no `drop`.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "notes-ubuntu-main-test-{}-{nanos}-{name}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Arquivo de dados + uma imagem sem uso em `images/`.
+    fn setup_images(tmp: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
+        let data = tmp.0.join("tasks.json");
+        let dir = images::images_dir(&data);
+        std::fs::create_dir_all(&dir).unwrap();
+        let orphan = dir.join("0123456789abcdef-10.png");
+        std::fs::write(&orphan, b"x").unwrap();
+        (data, dir, orphan)
+    }
+
+    #[test]
+    fn gc_skipped_when_data_file_was_corrupt() {
+        let tmp = TempDir::new("corrupt");
+        let (data, dir, orphan) = setup_images(&tmp);
+        std::fs::write(&data, b"{ isto nao e json").unwrap();
+        let list = storage::load(&data);
+        assert!(list.is_empty());
+        assert_eq!(collect_unused_images(&data, &dir, &list), None);
+        assert!(orphan.exists(), "imagem apagada com o arquivo corrompido");
+    }
+
+    #[test]
+    fn gc_skipped_without_data_file_or_with_empty_list() {
+        let tmp = TempDir::new("missing");
+        let (data, dir, orphan) = setup_images(&tmp);
+        let list = storage::load(&data);
+        assert_eq!(collect_unused_images(&data, &dir, &list), None);
+        storage::save(&data, &TaskList::default()).unwrap();
+        let list = storage::load(&data);
+        assert_eq!(collect_unused_images(&data, &dir, &list), None);
+        assert!(orphan.exists());
+    }
+
+    #[test]
+    fn gc_runs_on_a_good_non_empty_list() {
+        let tmp = TempDir::new("good");
+        let (data, dir, orphan) = setup_images(&tmp);
+        let mut list = TaskList::default();
+        list.add("tarefa");
+        storage::save(&data, &list).unwrap();
+        let list = storage::load(&data);
+        assert_eq!(collect_unused_images(&data, &dir, &list), Some(1));
+        assert!(!orphan.exists());
     }
 
     #[test]

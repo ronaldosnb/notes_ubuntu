@@ -15,7 +15,13 @@
 }
 
 .task-row {
-  transition: box-shadow 120ms ease-out, opacity 120ms ease-out;
+  transition: box-shadow 120ms ease-out, opacity 120ms ease-out,
+    background-color 150ms ease-out;
+}
+
+/* Um clique na linha abre os detalhes: realce discreto ao passar o mouse. */
+.boxed-list > row.task-row:hover {
+  background-color: alpha(currentColor, 0.03);
 }
 
 /* Ações discretas: esmaecidas até o mouse/foco chegar na linha. */
@@ -68,4 +74,49 @@
 /* Prévia do arrastar. */
 .drag-preview {
   padding: 12px 12px 12px 8px;
+}
+
+/* Prioridade: bolinha colorida (tons da paleta do GNOME). */
+.priority-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 9999px;
+}
+
+.priority-dot.priority-baixa {
+  background-color: #2ec27e;
+}
+
+.priority-dot.priority-media {
+  background-color: #f5c211;
+}
+
+.priority-dot.priority-alta {
+  background-color: #e01b24;
+}
+
+.priority-dot.done {
+  opacity: 0.4;
+}
+
+/* ----- diálogo de detalhes ----- */
+
+.detail-title.done {
+  text-decoration-line: line-through;
+}
+
+/* Fichas de categoria. */
+.category-chip {
+  min-height: 26px;
+  padding: 0 12px;
+  border-radius: 9999px;
+}
+
+.category-chip:checked {
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+}
+
+.description-card {
+  min-height: 140px;
 }
