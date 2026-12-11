@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gtk::{gdk, glib, pango};
 
+use crate::expand::{ExpandCtx, HOVER_DELAY, RowExpand};
 use crate::focus_guard::FocusGuard;
 use crate::model::{TaskId, TaskList};
 use crate::storage::{self, MIN_WINDOW_SIZE, WindowSize};
@@ -99,6 +100,67 @@ struct RowParts {
     row: gtk::ListBoxRow,
     text_slot: gtk::Box,
     label: gtk::Label,
+    /// Alça, caixa de marcar e botões: alinhados à primeira linha do texto.
+    controls: Vec<gtk::Widget>,
+    hover: Rc<RowHover>,
+}
+
+/// Texto recolhido (uma linha com "…") ou expandido (inteiro) de uma linha.
+/// Os controladores da linha guardam só referências fracas a ele; ao ser
+/// descartado (reconstrução das listas) cancela o temporizador pendente.
+struct RowHover {
+    label: gtk::Label,
+    state: Cell<RowExpand>,
+    timer: Cell<Option<glib::SourceId>>,
+}
+
+impl RowHover {
+    fn update(&self, f: impl FnOnce(&mut RowExpand)) {
+        let mut state = self.state.get();
+        f(&mut state);
+        self.state.set(state);
+    }
+
+    fn cancel_timer(&self) {
+        if let Some(id) = self.timer.take() {
+            id.remove();
+        }
+    }
+
+    /// Esquece o ponteiro (cancela o atraso de intenção).
+    fn forget_pointer(&self) {
+        self.cancel_timer();
+        self.update(RowExpand::pointer_leave);
+    }
+
+    fn apply(&self, ctx: ExpandCtx) {
+        set_label_expanded(&self.label, self.state.get().expanded(ctx));
+    }
+}
+
+impl Drop for RowHover {
+    fn drop(&mut self) {
+        self.cancel_timer();
+    }
+}
+
+/// Recolhido: uma linha terminada em "…". Expandido: texto inteiro, quebrado.
+fn set_label_expanded(label: &gtk::Label, expanded: bool) {
+    label.set_wrap(expanded);
+    label.set_ellipsize(if expanded {
+        pango::EllipsizeMode::None
+    } else {
+        pango::EllipsizeMode::End
+    });
+}
+
+/// Onde uma linha está: para saber se a mesma atividade continua no mesmo
+/// lugar depois de reconstruir as listas.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowSlot {
+    id: TaskId,
+    done: bool,
+    index: i32,
 }
 
 struct EditSession {
@@ -139,6 +201,10 @@ struct Inner {
     drag_id: Cell<Option<TaskId>>,
     drag_settling: Cell<bool>,
     drag_hot: Cell<(f64, f64)>,
+    /// Última entrada foi pelo teclado (ver `track_input_mode`).
+    keyboard_mode: Cell<bool>,
+    /// Posição do último movimento do ponteiro (ignora movimentos repetidos).
+    last_motion: Cell<Option<(f64, f64)>>,
     auto_hidden_at: Cell<Option<Instant>>,
     /// Distingue "clique fora" de redimensionar/mover a própria janela.
     focus_guard: RefCell<FocusGuard>,
@@ -338,6 +404,8 @@ impl Inner {
             drag_id: Cell::new(None),
             drag_settling: Cell::new(false),
             drag_hot: Cell::new((0.0, 0.0)),
+            keyboard_mode: Cell::new(false),
+            last_motion: Cell::new(None),
             auto_hidden_at: Cell::new(None),
             focus_guard: RefCell::default(),
             size_path,
@@ -387,11 +455,28 @@ impl Inner {
             move |_, event| {
                 if let Some(inner) = weak.upgrade() {
                     inner.track_pointer(event);
+                    inner.track_input_mode(event);
                 }
                 glib::Propagation::Proceed
             }
         ));
         self.window.add_controller(pointer);
+
+        // Ponteiro saiu da janela: é uso do mouse, e nenhuma linha continua
+        // "sob o mouse" (rede de segurança para linhas recriadas sob o
+        // ponteiro parado).
+        let motion = gtk::EventControllerMotion::new();
+        motion.connect_leave(glib::clone!(
+            #[strong]
+            weak,
+            move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.keyboard_mode.set(false);
+                    inner.forget_pointer();
+                }
+            }
+        ));
+        self.window.add_controller(motion);
 
         // Mudanças de tamanho da superfície (redimensionar interativo).
         self.window.connect_realize(glib::clone!(
@@ -517,6 +602,7 @@ impl Inner {
     fn hide(self: &Rc<Self>) {
         self.finish_edit(true, Focus::Keep);
         self.clear_drop_indicators();
+        self.forget_pointer();
         self.was_active.set(false);
         self.focus_guard.borrow_mut().reset();
         self.save_size();
@@ -540,6 +626,37 @@ impl Inner {
                 "notes-ubuntu: não foi possível salvar o tamanho da janela em {}: {e}",
                 self.size_path.display()
             ),
+        }
+    }
+
+    /// Teclado ou mouse: o foco do teclado só expande uma linha enquanto o
+    /// usuário está navegando pelo teclado (não quando o foco ficou na linha
+    /// por causa de um clique). Uma tecla liga; um clique ou um movimento real
+    /// do ponteiro desliga.
+    fn track_input_mode(&self, event: &gdk::Event) {
+        let keyboard = match event.event_type() {
+            // Só modificadores (ex.: Alt de um Alt+Tab) não contam.
+            gdk::EventType::KeyPress => {
+                if event
+                    .downcast_ref::<gdk::KeyEvent>()
+                    .is_some_and(|key| key.is_modifier())
+                {
+                    return;
+                }
+                true
+            }
+            gdk::EventType::ButtonPress | gdk::EventType::TouchBegin => false,
+            gdk::EventType::MotionNotify => {
+                let pos = event.position();
+                if self.last_motion.replace(pos) == pos {
+                    return;
+                }
+                false
+            }
+            _ => return,
+        };
+        if self.keyboard_mode.replace(keyboard) != keyboard {
+            self.refresh_expansion();
         }
     }
 
@@ -642,6 +759,10 @@ impl Inner {
             .borrow_mut()
             .retain(|id| pending.iter().any(|t| t.id == *id));
 
+        // Linha expandida pelo ponteiro: se a mesma atividade continuar no
+        // mesmo lugar (ex.: fim de uma edição em linha), segue expandida.
+        let hovered = self.hovered_slot();
+
         self.rows.borrow_mut().clear();
         self.pending_list.remove_all();
         self.done_list.remove_all();
@@ -656,6 +777,14 @@ impl Inner {
             let parts = self.build_row(task.id, &task.text, true, true);
             self.done_list.append(&parts.row);
             self.rows.borrow_mut().insert(task.id, parts);
+        }
+        for parts in self.rows.borrow().values() {
+            align_to_first_line(parts);
+        }
+        if let Some(slot) = hovered
+            && self.slot_of(slot.id) == Some(slot)
+        {
+            self.restore_hover(slot.id);
         }
 
         self.subtitle.set_label(&pending_summary(pending.len()));
@@ -705,27 +834,32 @@ impl Inner {
             .selectable(false)
             .css_classes(["task-row"])
             .build();
+        // Tudo alinhado ao topo (ver `align_to_first_line`): ao expandir o
+        // texto, os controles ficam na altura da primeira linha.
         let hbox = gtk::Box::builder()
             .spacing(6)
             .margin_start(6)
             .margin_end(6)
             .margin_top(4)
             .margin_bottom(4)
+            .valign(gtk::Align::Center)
             .build();
+        let mut controls: Vec<gtk::Widget> = Vec::with_capacity(4);
 
         if !done {
             let handle = gtk::Image::builder()
                 .icon_name("list-drag-handle-symbolic")
-                .valign(gtk::Align::Center)
+                .valign(gtk::Align::Start)
                 .tooltip_text("Arraste para reordenar (ou Alt+↑/↓)")
                 .css_classes(["drag-handle"])
                 .build();
             hbox.append(&handle);
+            controls.push(handle.upcast());
         }
 
         let check = gtk::CheckButton::builder()
             .active(checked)
-            .valign(gtk::Align::Center)
+            .valign(gtk::Align::Start)
             .tooltip_text(if done {
                 "Marcar como pendente"
             } else {
@@ -734,10 +868,10 @@ impl Inner {
             .build();
         check.update_property(&[gtk::accessible::Property::Label(text)]);
         hbox.append(&check);
+        controls.push(check.clone().upcast());
 
         let label = gtk::Label::builder()
             .label(text)
-            .wrap(true)
             .wrap_mode(pango::WrapMode::WordChar)
             .xalign(0.0)
             .hexpand(true)
@@ -747,6 +881,7 @@ impl Inner {
             label.add_css_class("done");
             label.add_css_class("dim-label");
         }
+        set_label_expanded(&label, false);
         let double_click = gtk::GestureClick::new();
         double_click.connect_pressed(glib::clone!(
             #[strong]
@@ -763,7 +898,7 @@ impl Inner {
         label.add_controller(double_click);
         let text_slot = gtk::Box::builder()
             .hexpand(true)
-            .valign(gtk::Align::Center)
+            .valign(gtk::Align::Start)
             .build();
         text_slot.append(&label);
         hbox.append(&text_slot);
@@ -779,6 +914,7 @@ impl Inner {
             }
         ));
         hbox.append(&edit_button);
+        controls.push(edit_button.upcast());
 
         let delete_button = icon_button("user-trash-symbolic", "Excluir");
         delete_button.connect_clicked(glib::clone!(
@@ -791,8 +927,16 @@ impl Inner {
             }
         ));
         hbox.append(&delete_button);
+        controls.push(delete_button.upcast());
 
         row.set_child(Some(&hbox));
+
+        let hover = Rc::new(RowHover {
+            label: label.clone(),
+            state: Cell::default(),
+            timer: Cell::default(),
+        });
+        self.setup_expand(&row, &hover);
 
         if done {
             check.connect_toggled(glib::clone!(
@@ -832,7 +976,175 @@ impl Inner {
             row,
             text_slot,
             label,
+            controls,
+            hover,
         }
+    }
+
+    // ----- texto recolhido / expandido ---------------------------------------
+
+    fn expand_ctx(&self) -> ExpandCtx {
+        ExpandCtx {
+            dragging: self.drag_id.get().is_some(),
+            keyboard: self.keyboard_mode.get(),
+        }
+    }
+
+    /// Reaplica o estado de todas as linhas (arrastar começou/terminou,
+    /// alternou entre teclado e mouse).
+    fn refresh_expansion(&self) {
+        let ctx = self.expand_ctx();
+        for parts in self.rows.borrow().values() {
+            parts.hover.apply(ctx);
+        }
+    }
+
+    /// Esquece o ponteiro em todas as linhas e as recolhe (a menos que o foco
+    /// do teclado esteja nelas).
+    fn forget_pointer(&self) {
+        let ctx = self.expand_ctx();
+        for parts in self.rows.borrow().values() {
+            parts.hover.forget_pointer();
+            parts.hover.apply(ctx);
+        }
+    }
+
+    /// Ponteiro (com atraso de intenção) e foco do teclado expandem a linha.
+    fn setup_expand(self: &Rc<Self>, row: &gtk::ListBoxRow, hover: &Rc<RowHover>) {
+        let weak = Rc::downgrade(self);
+        let weak_hover = Rc::downgrade(hover);
+
+        let motion = gtk::EventControllerMotion::new();
+        motion.connect_enter(glib::clone!(
+            #[strong]
+            weak,
+            #[strong]
+            weak_hover,
+            move |_, _, _| {
+                let (Some(inner), Some(hover)) = (weak.upgrade(), weak_hover.upgrade()) else {
+                    return;
+                };
+                let mut start = false;
+                hover.update(|s| start = s.pointer_enter());
+                if start {
+                    hover.cancel_timer();
+                    let weak = weak.clone();
+                    let weak_hover = weak_hover.clone();
+                    let id = glib::timeout_add_local_once(HOVER_DELAY, move || {
+                        let (Some(inner), Some(hover)) = (weak.upgrade(), weak_hover.upgrade())
+                        else {
+                            return;
+                        };
+                        // Já disparou: não pode mais ser removido.
+                        hover.timer.take();
+                        hover.update(RowExpand::hover_elapsed);
+                        hover.apply(inner.expand_ctx());
+                    });
+                    hover.timer.set(Some(id));
+                }
+                hover.apply(inner.expand_ctx());
+            }
+        ));
+        motion.connect_leave(glib::clone!(
+            #[strong]
+            weak,
+            #[strong]
+            weak_hover,
+            move |_| {
+                let (Some(inner), Some(hover)) = (weak.upgrade(), weak_hover.upgrade()) else {
+                    return;
+                };
+                hover.forget_pointer();
+                hover.apply(inner.expand_ctx());
+            }
+        ));
+        row.add_controller(motion);
+
+        let focus = gtk::EventControllerFocus::new();
+        focus.connect_contains_focus_notify(glib::clone!(
+            #[strong]
+            weak,
+            #[strong]
+            weak_hover,
+            move |focus| {
+                let (Some(inner), Some(hover)) = (weak.upgrade(), weak_hover.upgrade()) else {
+                    return;
+                };
+                let focused = focus.contains_focus();
+                hover.update(|s| s.set_focused(focused));
+                hover.apply(inner.expand_ctx());
+            }
+        ));
+        row.add_controller(focus);
+    }
+
+    /// Posição (lista, índice) de uma linha.
+    fn slot_of(&self, id: TaskId) -> Option<RowSlot> {
+        let rows = self.rows.borrow();
+        let row = &rows.get(&id)?.row;
+        Some(RowSlot {
+            id,
+            done: row.parent().as_ref() == Some(self.done_list.upcast_ref()),
+            index: row.index(),
+        })
+    }
+
+    /// Linha atualmente expandida pelo ponteiro.
+    fn hovered_slot(&self) -> Option<RowSlot> {
+        let id = self
+            .rows
+            .borrow()
+            .iter()
+            .find(|(_, p)| p.hover.state.get().hover_expanded())
+            .map(|(id, _)| *id)?;
+        self.slot_of(id)
+    }
+
+    /// Marca a linha recém-criada como sob o ponteiro (já expandida) e, depois
+    /// do próximo layout, confere se o ponteiro está mesmo sobre ela.
+    fn restore_hover(self: &Rc<Self>, id: TaskId) {
+        let Some(hover) = self.rows.borrow().get(&id).map(|p| p.hover.clone()) else {
+            return;
+        };
+        glib::g_debug!(LOG_DOMAIN, "linha {id}: continua expandida após reconstruir");
+        hover.update(RowExpand::pointer_restored);
+        hover.apply(self.expand_ctx());
+
+        let weak = Rc::downgrade(self);
+        let weak_hover = Rc::downgrade(&hover);
+        let frames = Cell::new(0);
+        // Callbacks de tick rodam antes do layout do mesmo quadro: espera o
+        // segundo, quando as linhas novas já têm posição.
+        self.window.add_tick_callback(move |_, _| {
+            frames.set(frames.get() + 1);
+            if frames.get() < 2 {
+                return glib::ControlFlow::Continue;
+            }
+            if let (Some(inner), Some(hover)) = (weak.upgrade(), weak_hover.upgrade())
+                && hover.state.get().hover_expanded()
+                && inner.row_under_pointer() != Some(id)
+            {
+                glib::g_debug!(LOG_DOMAIN, "linha {id}: ponteiro não está mais nela");
+                hover.forget_pointer();
+                hover.apply(inner.expand_ctx());
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    /// Atividade cuja linha está sob o ponteiro, se houver.
+    fn row_under_pointer(&self) -> Option<TaskId> {
+        let surface = self.window.surface()?;
+        let pointer = surface.display().default_seat()?.pointer()?;
+        let (x, y, _) = surface.device_position(&pointer)?;
+        let (dx, dy) = self.window.surface_transform();
+        let picked = self.window.pick(x - dx, y - dy, gtk::PickFlags::DEFAULT)?;
+        let row = picked.ancestor(gtk::ListBoxRow::static_type())?;
+        self.rows
+            .borrow()
+            .iter()
+            .find(|(_, p)| p.row.upcast_ref::<gtk::Widget>() == &row)
+            .map(|(id, _)| *id)
     }
 
     // ----- ações -------------------------------------------------------------
@@ -953,6 +1265,9 @@ impl Inner {
 
         parts.text_slot.remove(&parts.label);
         parts.text_slot.append(&entry);
+        // A entrada tem a altura dos botões: centralizada, sem o recuo do texto.
+        parts.text_slot.set_margin_top(0);
+        parts.text_slot.set_valign(gtk::Align::Center);
         drop(rows);
         self.edit.replace(Some(EditSession {
             id,
@@ -1017,6 +1332,8 @@ impl Inner {
             move |_, drag| {
                 let Some(inner) = weak.upgrade() else { return };
                 inner.drag_id.set(Some(id));
+                // Nada expandido durante o arrastar.
+                inner.refresh_expansion();
                 // Prévia com fundo próprio (a linha é transparente na boxed-list).
                 let preview = drag_preview(&text, row.width());
                 gtk::DragIcon::for_drag(drag).set_child(Some(&preview));
@@ -1035,6 +1352,7 @@ impl Inner {
                 let Some(inner) = weak.upgrade() else { return };
                 inner.drag_id.set(None);
                 inner.clear_drop_indicators();
+                inner.refresh_expansion();
                 // O foco pode voltar à janela só um pouco depois do fim do arrastar.
                 inner.drag_settling.set(true);
                 let weak = weak.clone();
@@ -1195,6 +1513,21 @@ impl Inner {
     }
 }
 
+/// Alinha os controles da linha (alça, caixa de marcar, botões) e a primeira
+/// linha do texto pelo centro de uma faixa da altura do mais alto deles. Com o
+/// texto numa linha só fica igual a centralizar tudo; com o texto expandido,
+/// os controles continuam na altura da primeira linha. Chamado com o texto
+/// recolhido e a linha já na janela (para o CSS valer na medição).
+fn align_to_first_line(parts: &RowParts) {
+    let height = |w: &gtk::Widget| w.measure(gtk::Orientation::Vertical, -1).1;
+    let line = height(parts.label.upcast_ref());
+    let band = parts.controls.iter().map(height).fold(line, i32::max);
+    for control in &parts.controls {
+        control.set_margin_top((band - height(control)) / 2);
+    }
+    parts.text_slot.set_margin_top((band - line) / 2);
+}
+
 /// Cartão mostrado sob o ponteiro enquanto uma linha é arrastada.
 fn drag_preview(text: &str, width: i32) -> gtk::Widget {
     let handle = gtk::Image::from_icon_name("list-drag-handle-symbolic");
@@ -1215,11 +1548,12 @@ fn drag_preview(text: &str, width: i32) -> gtk::Widget {
     card.upcast()
 }
 
+/// Botão de ação da linha (alinhado ao topo: ver `align_to_first_line`).
 fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
     gtk::Button::builder()
         .icon_name(icon)
         .tooltip_text(tooltip)
-        .valign(gtk::Align::Center)
+        .valign(gtk::Align::Start)
         .css_classes(["flat", "circular", "task-action"])
         .build()
 }

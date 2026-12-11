@@ -14,6 +14,7 @@
 //! - `NOTES_UBUNTU_DATA`   substitui o arquivo de dados padrão;
 //! - `NOTES_UBUNTU_CONFIG` substitui o arquivo com o tamanho da janela.
 
+mod expand;
 mod focus_guard;
 mod model;
 mod storage;
